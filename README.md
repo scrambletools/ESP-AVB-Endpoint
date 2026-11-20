@@ -124,10 +124,15 @@ controller, and the Apple ATDECC controller (built into MacOS).
   image for ATDECC controllers ("Coprocessor firmware", through
   esp_hosted_avb), and the entity model's variant octet gains 10
   (model 8C1F6436C0301001 with the ES8389 hat, ...1101 with the ES8311). Failover
-  from wired to wireless over the coprocessor is planned: wired
+  from wired to wireless over the coprocessor is being built: wired
   preferred whenever it is connected, and a stream that moves to Wi-Fi
   reconnects as Class B only where its talker offers Class B, otherwise
-  it stays disconnected until wired is back.
+  it stays disconnected until wired is back. So far the time plane:
+  `CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION` joins the bridge as a standby
+  station, and `CONFIG_EXAMPLE_WIFI_FAILOVER` keeps the PTP clock on
+  gPTP from the coprocessor's FTM time (esp_hosted_avb's clock link and
+  Wi-Fi time, esp_ptp's external time source) while the wired source is
+  lost; the station's frames reach the endpoint and are counted.
 - **ESP32-C6 wireless endpoint:** tested on a generic ESP32-C6 dev
   board. The c6 has no on-chip MAC, so the PTP daemon disciplines a
   software clock backed by `esp_timer` (`ptp_clock_sw.c`). Time sync

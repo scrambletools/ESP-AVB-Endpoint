@@ -10,6 +10,11 @@ if(CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION)
     list(APPEND srcs "copro_station.c")
 endif()
 
+# Wired-to-Wi-Fi failover through the coprocessor (EXAMPLE_WIFI_FAILOVER).
+if(CONFIG_EXAMPLE_WIFI_FAILOVER)
+    list(APPEND srcs "failover.c")
+endif()
+
 # Status OLED is optional hardware; compile it only when selected.
 if(CONFIG_EXAMPLE_AVB_OLED_DISPLAY)
     list(APPEND srcs "avb_endpoint_oled.c")

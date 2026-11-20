@@ -47,6 +47,34 @@ menu "AVB Example Configuration"
             as the standby link for wired-to-wireless failover. It
             carries no traffic yet.
 
+    config EXAMPLE_WIFI_FAILOVER
+        bool "Fail over to the coprocessor's Wi-Fi when wired is lost"
+        depends on HOSTED_AVB_WIFI_TIME && EXAMPLE_WIFI_COPROCESSOR_STATION
+        select ESP_AVB_WIFI_FAILOVER
+        default n
+        help
+            Wired stays preferred. So far the time plane only: the
+            coprocessor station's FTM time keeps the PTP clock on gPTP
+            while the wired source is lost, through esp_ptp's external
+            time source, and wired takes back over when it returns.
+
+    choice EXAMPLE_WIFI_FAILOVER_MODE
+        prompt "Wi-Fi time mode"
+        depends on EXAMPLE_WIFI_FAILOVER
+        default EXAMPLE_WIFI_FAILOVER_STANDBY
+
+        config EXAMPLE_WIFI_FAILOVER_STANDBY
+            bool "Steer the clock while the wired source is lost"
+        config EXAMPLE_WIFI_FAILOVER_SHADOW
+            bool "Measure only (EXTERNAL lines)"
+        config EXAMPLE_WIFI_FAILOVER_TEST_CYCLE
+            bool "Test: 2 min measuring, then 5 min steering with wired up"
+            help
+                While the Wi-Fi time steers the clock, wired Sync is only
+                measured, so the EXTERNAL "wired vs clock" lines give the
+                Wi-Fi-held clock's error against wired gPTP.
+    endchoice
+
     config EXAMPLE_AVB_TALKER
         bool "Enable AVB Talker"
         default y

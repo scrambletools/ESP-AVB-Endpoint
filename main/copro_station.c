@@ -15,6 +15,7 @@
 #include "esp_avb.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -81,9 +82,25 @@ static bool step(esp_err_t err, const char *what) {
 }
 
 void copro_station_start(void) {
-  /* No network interface takes the station's frames yet, so esp-hosted
+#if CONFIG_ESP_AVB_WIFI_FAILOVER
+  /* esp-hosted delivers the station's frames only to a netif with the
+   * default station key; esp_avb takes them from there. Layer 2 only: no
+   * address, no DHCP. */
+  esp_netif_inherent_config_t netif = ESP_NETIF_INHERENT_DEFAULT_WIFI_STA();
+  netif.flags = ESP_NETIF_FLAG_AUTOUP;
+  netif.ip_info = NULL;
+  netif.if_key = "WIFI_STA_DEF";
+  netif.if_desc = "sta0";
+  if (!esp_netif_create_wifi(WIFI_IF_STA, &netif))
+    ESP_LOGE(TAG, "No station netif; its frames are dropped");
+  else
+    step(esp_wifi_set_default_wifi_sta_handlers(),
+         "esp_wifi_set_default_wifi_sta_handlers");
+#else
+  /* No network interface takes the station's frames, so esp-hosted
    * drops each one, with a warning per frame that would flood the log. */
   esp_log_level_set("eh_rx_guard", ESP_LOG_ERROR);
+#endif
   wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
   if (!step(esp_wifi_init(&init), "esp_wifi_init"))
     return; /* the coprocessor isn't up: Ethernet only */

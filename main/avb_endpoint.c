@@ -72,6 +72,9 @@
 #if CONFIG_HOSTED_AVB_WIFI_TIME
 #include <hosted_avb_wifi_time.h>
 #endif
+#if CONFIG_EXAMPLE_WIFI_FAILOVER
+#include "failover.h"
+#endif
 
 #if defined(CONFIG_ESP_PTP_PORT0_MEDIUM_WIFI_FTM) ||                               \
     defined(CONFIG_ESP_PTP_PORT1_MEDIUM_WIFI_FTM)
@@ -244,6 +247,9 @@ static void start_ethernet_endpoint(void) {
   esp_err_t time_err = hosted_avb_wifi_time_start();
   if (time_err != ESP_OK)
     ESP_LOGE(TAG, "Wi-Fi time not started: %s", esp_err_to_name(time_err));
+#endif
+#if CONFIG_EXAMPLE_WIFI_FAILOVER
+  failover_start();
 #endif
 }
 
