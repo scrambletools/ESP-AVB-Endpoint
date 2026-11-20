@@ -66,6 +66,9 @@
 #if CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION
 #include "copro_station.h"
 #endif
+#if CONFIG_HOSTED_AVB_CLOCK_LINK
+#include <hosted_avb_clock_link.h>
+#endif
 
 #if defined(CONFIG_ESP_PTP_PORT0_MEDIUM_WIFI_FTM) ||                               \
     defined(CONFIG_ESP_PTP_PORT1_MEDIUM_WIFI_FTM)
@@ -225,6 +228,13 @@ static void start_ethernet_endpoint(void) {
 #if CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION
   /* The coprocessor joins the bridge as the standby link. */
   copro_station_start();
+#endif
+#if CONFIG_HOSTED_AVB_CLOCK_LINK
+  /* Pair the coprocessor's clocks with this PTP clock over the board's
+   * clock link. */
+  esp_err_t link_err = hosted_avb_clock_link_start();
+  if (link_err != ESP_OK)
+    ESP_LOGE(TAG, "Clock link not started: %s", esp_err_to_name(link_err));
 #endif
 }
 
