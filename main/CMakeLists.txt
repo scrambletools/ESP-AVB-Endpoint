@@ -5,6 +5,11 @@ if(CONFIG_SPI_FLASH_OVERRIDE_CHIP_DRIVER_LIST)
     list(APPEND srcs "flash_chips.c")
 endif()
 
+# The Wi-Fi coprocessor's standby station (EXAMPLE_WIFI_COPROCESSOR_STATION).
+if(CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION)
+    list(APPEND srcs "copro_station.c")
+endif()
+
 # Status OLED is optional hardware; compile it only when selected.
 if(CONFIG_EXAMPLE_AVB_OLED_DISPLAY)
     list(APPEND srcs "avb_endpoint_oled.c")

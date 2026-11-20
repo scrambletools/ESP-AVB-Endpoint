@@ -63,6 +63,9 @@
 #if CONFIG_ESP_AVB_COPROCESSOR_FW_OBJECT
 #include <hosted_avb_coprocessor_fw.h>
 #endif
+#if CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION
+#include "copro_station.h"
+#endif
 
 #if defined(CONFIG_ESP_PTP_PORT0_MEDIUM_WIFI_FTM) ||                               \
     defined(CONFIG_ESP_PTP_PORT1_MEDIUM_WIFI_FTM)
@@ -218,6 +221,11 @@ static void start_ethernet_endpoint(void) {
 #endif
 
   avb_start(&avb_config);
+
+#if CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION
+  /* The coprocessor joins the bridge as the standby link. */
+  copro_station_start();
+#endif
 }
 
 #endif /* CONFIG_ESP_PTP_PORT0_MEDIUM_ETH_HWTS */

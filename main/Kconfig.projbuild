@@ -37,6 +37,16 @@ menu "AVB Example Configuration"
             sdkconfig.defaults.wifi_coprocessor added to SDKCONFIG_DEFAULTS,
             which holds the board's SDIO settings.
 
+    config EXAMPLE_WIFI_COPROCESSOR_STATION
+        bool "Join the bridge's Wi-Fi as a standby station"
+        depends on EXAMPLE_WIFI_COPROCESSOR
+        default n
+        help
+            The coprocessor joins EXAMPLE_AVB_WIFI_SSID as a station, with
+            the second address of the board's run, and stays associated
+            as the standby link for wired-to-wireless failover. It
+            carries no traffic yet.
+
     config EXAMPLE_AVB_TALKER
         bool "Enable AVB Talker"
         default y
@@ -320,7 +330,7 @@ menu "AVB Example Configuration"
     config EXAMPLE_AVB_WIFI_SSID
         string "Wi-Fi network a station joins"
         default "ESP-AVB-Bridge"
-        depends on ESP_PTP_PORT0_MEDIUM_WIFI_FTM || ESP_PTP_PORT1_MEDIUM_WIFI_FTM
+        depends on ESP_PTP_PORT0_MEDIUM_WIFI_FTM || ESP_PTP_PORT1_MEDIUM_WIFI_FTM || EXAMPLE_WIFI_COPROCESSOR_STATION
         help
             SSID of the access point a Wi-Fi station associates to. The
             default is the AVB bridge's SoftAP. The station matches the
@@ -330,7 +340,7 @@ menu "AVB Example Configuration"
     config EXAMPLE_AVB_WIFI_PASSWORD
         string "Wi-Fi network password"
         default ""
-        depends on ESP_PTP_PORT0_MEDIUM_WIFI_FTM || ESP_PTP_PORT1_MEDIUM_WIFI_FTM
+        depends on ESP_PTP_PORT0_MEDIUM_WIFI_FTM || ESP_PTP_PORT1_MEDIUM_WIFI_FTM || EXAMPLE_WIFI_COPROCESSOR_STATION
         help
             Empty joins an open network. Otherwise the station accepts
             WPA2-PSK or WPA3-SAE (either SAE password element method),
