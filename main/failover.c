@@ -70,14 +70,16 @@ static void test_cycle_task(void *arg) {
   }
 }
 #else
-/* Wired gPTP good: link up, the wired source selected and valid, and the
- * port asCapable. */
+/* Wired gPTP good: link up, the wired source selected and valid (not the
+ * Wi-Fi-held one), and the port asCapable. */
 static bool wired_good(void) {
   if (!ptpd_port_link_up(0))
     return false;
   struct ptpd_status_s status;
+  /* While Wi-Fi time holds the clock, status reports the last source
+   * as valid; that is not wired gPTP. */
   return ptpd_status(0, &status) == 0 && status.clock_source_valid &&
-         status.as_capable;
+         status.as_capable && !status.external_holding;
 }
 
 static void failover_task(void *arg) {
