@@ -11,8 +11,8 @@
  * Control traffic: wired is preferred. When the Ethernet link drops and
  * the coprocessor station is associated, esp_avb sends and receives the
  * entity's control traffic through the station. When the link is back
- * and wired gPTP has been good for the hold-off, it moves back. Streams
- * are not moved yet.
+ * and wired gPTP has been good for the hold-off, it moves back. esp_avb
+ * restarts the streams over the new path on each switch.
  *
  * Tests: the test cycle alternates measuring and Wi-Fi steering with
  * wired up; the link test powers the Ethernet PHY down for a while every
