@@ -127,12 +127,16 @@ controller, and the Apple ATDECC controller (built into MacOS).
   from wired to wireless over the coprocessor is being built: wired
   preferred whenever it is connected, and a stream that moves to Wi-Fi
   reconnects as Class B only where its talker offers Class B, otherwise
-  it stays disconnected until wired is back. So far the time plane:
+  it stays disconnected until wired is back. Built so far:
   `CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION` joins the bridge as a standby
-  station, and `CONFIG_EXAMPLE_WIFI_FAILOVER` keeps the PTP clock on
-  gPTP from the coprocessor's FTM time (esp_hosted_avb's clock link and
-  Wi-Fi time, esp_ptp's external time source) while the wired source is
-  lost; the station's frames reach the endpoint and are counted.
+  station, and `CONFIG_EXAMPLE_WIFI_FAILOVER` fails over by itself when
+  the Ethernet link drops. The PTP clock stays on gPTP from the
+  coprocessor's FTM time (esp_hosted_avb's clock link and Wi-Fi time,
+  esp_ptp's external time source), and the entity's control traffic
+  (ADP, AECP, ACMP, MSRP, MVRP) moves to the station. It fails back
+  once wired gPTP has been good for the hold-off. On the bench a 5
+  minute Ethernet outage failed over in about 2.5 s and the clock was
+  310 ns from gPTP when wired returned. Streams are not moved yet.
 - **ESP32-C6 wireless endpoint:** tested on a generic ESP32-C6 dev
   board. The c6 has no on-chip MAC, so the PTP daemon disciplines a
   software clock backed by `esp_timer` (`ptp_clock_sw.c`). Time sync

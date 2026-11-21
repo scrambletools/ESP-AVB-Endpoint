@@ -53,20 +53,23 @@ menu "AVB Example Configuration"
         select ESP_AVB_WIFI_FAILOVER
         default n
         help
-            Wired stays preferred. So far the time plane only: the
-            coprocessor station's FTM time keeps the PTP clock on gPTP
-            while the wired source is lost, through esp_ptp's external
-            time source, and wired takes back over when it returns.
+            Wired stays preferred. The coprocessor station's FTM time keeps
+            the PTP clock on gPTP while the wired source is lost, through
+            esp_ptp's external time source. When the Ethernet link drops
+            and the station is associated, the entity's control traffic
+            (ADP, AECP, ACMP, MSRP, MVRP) moves to the station; it moves
+            back once wired gPTP has been good for the hold-off. Streams
+            are not moved yet.
 
     choice EXAMPLE_WIFI_FAILOVER_MODE
-        prompt "Wi-Fi time mode"
+        prompt "Failover mode"
         depends on EXAMPLE_WIFI_FAILOVER
         default EXAMPLE_WIFI_FAILOVER_STANDBY
 
         config EXAMPLE_WIFI_FAILOVER_STANDBY
-            bool "Steer the clock while the wired source is lost"
+            bool "Automatic: fail over when Ethernet drops"
         config EXAMPLE_WIFI_FAILOVER_SHADOW
-            bool "Measure only (EXTERNAL lines)"
+            bool "Measure only (EXTERNAL lines), never fail over"
         config EXAMPLE_WIFI_FAILOVER_TEST_CYCLE
             bool "Test: 2 min measuring, then 5 min steering with wired up"
             help
@@ -74,6 +77,21 @@ menu "AVB Example Configuration"
                 measured, so the EXTERNAL "wired vs clock" lines give the
                 Wi-Fi-held clock's error against wired gPTP.
     endchoice
+
+    config EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S
+        int "Seconds wired gPTP must be good before failing back"
+        depends on EXAMPLE_WIFI_FAILOVER_STANDBY
+        range 0 600
+        default 15
+
+    config EXAMPLE_WIFI_FAILOVER_TEST_LINK
+        bool "Test: power the Ethernet PHY down 5 min in every 7"
+        depends on EXAMPLE_WIFI_FAILOVER_STANDBY
+        default n
+        help
+            A real link loss at both ends, as with a pulled cable, so the
+            automatic failover acts and fails back. The EXTERNAL "wired
+            back" line gives the clock's error after the outage.
 
     config EXAMPLE_AVB_TALKER
         bool "Enable AVB Talker"

@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +16,9 @@ extern "C" {
  * and rejoins whenever it drops. Returns at once; does nothing when the
  * coprocessor isn't up. */
 void copro_station_start(void);
+
+/* True while the standby station is associated. */
+bool copro_station_associated(void);
 
 #ifdef __cplusplus
 }

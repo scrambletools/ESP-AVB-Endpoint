@@ -2,27 +2,45 @@
  * Copyright 2026 Scramble Tools
  * License: MIT
  *
- * Wired-to-Wi-Fi failover (see failover.h): the time plane. Each Wi-Fi
- * time measurement, already on this PTP clock through the clock link,
- * goes to esp_ptp's external time source. In standby it steers the clock
- * only while the wired source is lost; the test cycle alternates shadow
- * and forced so the forced periods show, against wired gPTP, how well
- * the Wi-Fi time alone holds the clock.
+ * Wired-to-Wi-Fi failover (see failover.h).
+ *
+ * Time: each Wi-Fi time measurement, already on this PTP clock through the
+ * clock link, goes to esp_ptp's external time source. In standby it
+ * steers the clock only while the wired source is lost.
+ *
+ * Control traffic: wired is preferred. When the Ethernet link drops and
+ * the coprocessor station is associated, esp_avb sends and receives the
+ * entity's control traffic through the station. When the link is back
+ * and wired gPTP has been good for the hold-off, it moves back. Streams
+ * are not moved yet.
+ *
+ * Tests: the test cycle alternates measuring and Wi-Fi steering with
+ * wired up; the link test powers the Ethernet PHY down for a while every
+ * cycle, a real link loss at both ends, and lets the failover act.
  */
 #include "failover.h"
 
 #include <hosted_avb_wifi_time.h>
+#include <inttypes.h>
 
+#include "copro_station.h"
+#include "esp_avb.h"
 #include "esp_log.h"
+#include "esp_ptp.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ptp_external.h"
 #include "sdkconfig.h"
 
-#define TEST_SHADOW_S 120
-#define TEST_FORCED_S 300
+#define POLL_MS 250
+#define LINK_LOSS_DEBOUNCE_US (300 * 1000LL)
+#define HOLD_OFF_US (CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S * 1000000LL)
+#define TEST_WIRED_S 120
+#define TEST_AWAY_S 300
 
 static const char *TAG = "failover";
+static esp_eth_handle_t s_eth;
 
 static void on_wifi_time(const hosted_avb_wifi_time_sample_t *sample,
                          void *context) {
@@ -38,17 +56,115 @@ static void on_wifi_time(const hosted_avb_wifi_time_sample_t *sample,
 static void test_cycle_task(void *arg) {
   for (unsigned cycle = 1;; cycle++) {
     ptpd_external_set_mode(PTP_EXTERNAL_SHADOW);
-    ESP_LOGW(TAG, "FAILOVERTEST,%u,shadow for %d s", cycle, TEST_SHADOW_S);
-    vTaskDelay(pdMS_TO_TICKS(TEST_SHADOW_S * 1000));
+    esp_avb_failover_use_wifi(false);
+    ESP_LOGW(TAG, "FAILOVERTEST,%u,wired for %d s", cycle, TEST_WIRED_S);
+    vTaskDelay(pdMS_TO_TICKS(TEST_WIRED_S * 1000));
     ptpd_external_set_mode(PTP_EXTERNAL_FORCED);
-    ESP_LOGW(TAG, "FAILOVERTEST,%u,Wi-Fi time steers the clock for %d s",
-             cycle, TEST_FORCED_S);
-    vTaskDelay(pdMS_TO_TICKS(TEST_FORCED_S * 1000));
+    esp_avb_failover_use_wifi(true);
+    ESP_LOGW(TAG, "FAILOVERTEST,%u,on Wi-Fi (time and control) for %d s",
+             cycle, TEST_AWAY_S);
+    vTaskDelay(pdMS_TO_TICKS(TEST_AWAY_S * 1000));
+  }
+}
+#else
+/* Wired gPTP good: link up, the wired source selected and valid, and the
+ * port asCapable. */
+static bool wired_good(void) {
+  if (!ptpd_port_link_up(0))
+    return false;
+  struct ptpd_status_s status;
+  return ptpd_status(0, &status) == 0 && status.clock_source_valid &&
+         status.as_capable;
+}
+
+static void failover_task(void *arg) {
+  bool on_wifi = false, no_path_logged = false;
+  int64_t link_down_since = 0, good_since = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+    int64_t now = esp_timer_get_time();
+    bool link = ptpd_port_link_up(0);
+    if (!on_wifi) {
+      if (link) {
+        link_down_since = 0;
+        no_path_logged = false;
+        continue;
+      }
+      if (!link_down_since)
+        link_down_since = now;
+      if (now - link_down_since < LINK_LOSS_DEBOUNCE_US)
+        continue;
+      if (!copro_station_associated()) {
+        if (!no_path_logged)
+          ESP_LOGW(TAG, "FAILOVER,Ethernet down and no Wi-Fi station: no path");
+        no_path_logged = true;
+        continue;
+      }
+      on_wifi = true;
+      good_since = 0;
+      esp_avb_failover_use_wifi(true);
+      ESP_LOGW(TAG, "FAILOVER,to Wi-Fi (Ethernet link down %" PRId64 " ms)",
+               (now - link_down_since) / 1000);
+      continue;
+    }
+    /* On Wi-Fi: back once wired gPTP has been good for the hold-off. */
+    if (!wired_good()) {
+      good_since = 0;
+      continue;
+    }
+    if (!good_since) {
+      good_since = now;
+      ESP_LOGI(TAG, "FAILOVER,wired gPTP good again; back in %d s",
+               CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S);
+    }
+    if (now - good_since < HOLD_OFF_US)
+      continue;
+    on_wifi = false;
+    link_down_since = 0;
+    esp_avb_failover_use_wifi(false);
+    ESP_LOGW(TAG, "FAILOVER,back to Ethernet");
   }
 }
 #endif
 
-void failover_start(void) {
+#if CONFIG_EXAMPLE_WIFI_FAILOVER_TEST_LINK
+#define PHY_BMCR 0
+#define BMCR_POWER_DOWN (1U << 11)
+#define BMCR_RESTART_AUTONEG (1U << 9)
+#define BMCR_AUTONEG (1U << 12)
+
+static void set_phy_power(bool on) {
+  uint32_t value = 0;
+  esp_eth_phy_reg_rw_data_t reg = {.reg_addr = PHY_BMCR, .reg_value_p = &value};
+  if (esp_eth_ioctl(s_eth, ETH_CMD_READ_PHY_REG, &reg) != ESP_OK) {
+    ESP_LOGE(TAG, "PHY read failed");
+    return;
+  }
+  value = on ? (value & ~BMCR_POWER_DOWN) |
+                   ((value & BMCR_AUTONEG) ? BMCR_RESTART_AUTONEG : 0)
+             : value | BMCR_POWER_DOWN;
+  if (esp_eth_ioctl(s_eth, ETH_CMD_WRITE_PHY_REG, &reg) != ESP_OK)
+    ESP_LOGE(TAG, "PHY write failed");
+}
+
+/* Powers the Ethernet PHY down for a while every cycle: the link drops
+ * at both ends, as with a pulled cable, and the failover acts. */
+static void test_link_task(void *arg) {
+  for (unsigned cycle = 1;; cycle++) {
+    ESP_LOGW(TAG, "FAILOVERTEST,%u,wired for %d s", cycle, TEST_WIRED_S);
+    vTaskDelay(pdMS_TO_TICKS(TEST_WIRED_S * 1000));
+    ESP_LOGW(TAG, "FAILOVERTEST,%u,Ethernet PHY off for %d s", cycle,
+             TEST_AWAY_S);
+    set_phy_power(false);
+    vTaskDelay(pdMS_TO_TICKS(TEST_AWAY_S * 1000));
+    set_phy_power(true);
+    ESP_LOGW(TAG, "FAILOVERTEST,%u,Ethernet PHY on", cycle);
+  }
+}
+#endif
+
+void failover_start(esp_eth_handle_t eth) {
+  s_eth = eth;
   hosted_avb_wifi_time_set_callback(on_wifi_time, NULL);
 #if CONFIG_EXAMPLE_WIFI_FAILOVER_SHADOW
   ptpd_external_set_mode(PTP_EXTERNAL_SHADOW);
@@ -59,6 +175,17 @@ void failover_start(void) {
     ESP_LOGE(TAG, "No test task");
 #else
   ptpd_external_set_mode(PTP_EXTERNAL_STANDBY);
-  ESP_LOGI(TAG, "Wi-Fi time on standby for a lost wired source");
+  if (xTaskCreate(failover_task, "failover", 3072, NULL, 3, NULL) != pdPASS) {
+    ESP_LOGE(TAG, "No failover task");
+    return;
+  }
+  ESP_LOGI(TAG, "Failover armed: Wi-Fi takes over when Ethernet drops, "
+                "back %d s after wired gPTP is good",
+           CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S);
+#if CONFIG_EXAMPLE_WIFI_FAILOVER_TEST_LINK
+  if (xTaskCreate(test_link_task, "failover_link", 2560, NULL, 2, NULL) !=
+      pdPASS)
+    ESP_LOGE(TAG, "No link test task");
+#endif
 #endif
 }

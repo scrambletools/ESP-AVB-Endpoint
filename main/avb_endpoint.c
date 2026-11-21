@@ -249,7 +249,7 @@ static void start_ethernet_endpoint(void) {
     ESP_LOGE(TAG, "Wi-Fi time not started: %s", esp_err_to_name(time_err));
 #endif
 #if CONFIG_EXAMPLE_WIFI_FAILOVER
-  failover_start();
+  failover_start(s_eth_handle);
 #endif
 }
 

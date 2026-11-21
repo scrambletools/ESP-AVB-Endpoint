@@ -26,6 +26,7 @@
 
 static const char *TAG = "copro_sta";
 static volatile bool s_associated;
+static uint8_t s_station_mac[6];
 static TaskHandle_t s_task;
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id,
@@ -37,6 +38,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id,
   case WIFI_EVENT_STA_CONNECTED: {
     const wifi_event_sta_connected_t *event = data;
     s_associated = true;
+#if CONFIG_ESP_AVB_WIFI_FAILOVER
+    esp_avb_failover_set_station(true, s_station_mac);
+#endif
     ESP_LOGW(TAG, "Joined '%.*s' (BSSID %02x:%02x:%02x:%02x:%02x:%02x, "
                   "channel %u, AID %u)",
              event->ssid_len, (const char *)event->ssid, event->bssid[0],
@@ -49,6 +53,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id,
     if (s_associated)
       ESP_LOGW(TAG, "Left the access point (reason %u)", event->reason);
     s_associated = false;
+#if CONFIG_ESP_AVB_WIFI_FAILOVER
+    esp_avb_failover_set_station(false, NULL);
+#endif
     if (s_task)
       xTaskNotifyGive(s_task); /* rejoin from the task, after a pause */
     break;
@@ -116,6 +123,7 @@ void copro_station_start(void) {
   uint8_t mac[6];
   if (avb_registry_base_mac(mac)) {
     mac[5] += 1;
+    memcpy(s_station_mac, mac, sizeof(s_station_mac));
     if (step(esp_wifi_set_mac(WIFI_IF_STA, mac), "esp_wifi_set_mac"))
       ESP_LOGI(TAG, "Station MAC %02x:%02x:%02x:%02x:%02x:%02x", mac[0],
                mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -147,3 +155,5 @@ void copro_station_start(void) {
     ESP_LOGI(TAG, "Joining '%s' as the standby station",
              CONFIG_EXAMPLE_AVB_WIFI_SSID);
 }
+
+bool copro_station_associated(void) { return s_associated; }
