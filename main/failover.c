@@ -35,6 +35,9 @@
 
 #define POLL_MS 250
 #define LINK_LOSS_DEBOUNCE_US (300 * 1000LL)
+/* Wired gPTP lost with the link still up (a switch that stopped
+ * forwarding time, say), after it had been good since the link came up. */
+#define WIRED_LOSS_US (5 * 1000 * 1000LL)
 #define HOLD_OFF_US (CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S * 1000000LL)
 #define TEST_WIRED_S 120
 #define TEST_AWAY_S 300
@@ -78,33 +81,54 @@ static bool wired_good(void) {
 }
 
 static void failover_task(void *arg) {
-  bool on_wifi = false, no_path_logged = false;
-  int64_t link_down_since = 0, good_since = 0;
+  bool on_wifi = false, no_path_logged = false, seen_good = false;
+  int64_t link_down_since = 0, good_since = 0, wired_bad_since = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     int64_t now = esp_timer_get_time();
     bool link = ptpd_port_link_up(0);
     if (!on_wifi) {
+      const char *reason = NULL;
+      int64_t lost_ms = 0;
       if (link) {
         link_down_since = 0;
+        /* With the link up, wired gPTP that was good and has been lost
+         * for a while is lost too. */
+        if (wired_good()) {
+          seen_good = true;
+          wired_bad_since = 0;
+        } else if (seen_good) {
+          if (!wired_bad_since)
+            wired_bad_since = now;
+          if (now - wired_bad_since >= WIRED_LOSS_US) {
+            reason = "wired gPTP lost";
+            lost_ms = (now - wired_bad_since) / 1000;
+          }
+        }
+      } else {
+        seen_good = false;
+        wired_bad_since = 0;
+        if (!link_down_since)
+          link_down_since = now;
+        if (now - link_down_since >= LINK_LOSS_DEBOUNCE_US) {
+          reason = "Ethernet link down";
+          lost_ms = (now - link_down_since) / 1000;
+        }
+      }
+      if (!reason) {
         no_path_logged = false;
         continue;
       }
-      if (!link_down_since)
-        link_down_since = now;
-      if (now - link_down_since < LINK_LOSS_DEBOUNCE_US)
-        continue;
       if (!copro_station_associated()) {
         if (!no_path_logged)
-          ESP_LOGW(TAG, "FAILOVER,Ethernet down and no Wi-Fi station: no path");
+          ESP_LOGW(TAG, "FAILOVER,%s and no Wi-Fi station: no path", reason);
         no_path_logged = true;
         continue;
       }
       on_wifi = true;
       good_since = 0;
       esp_avb_failover_use_wifi(true);
-      ESP_LOGW(TAG, "FAILOVER,to Wi-Fi (Ethernet link down %" PRId64 " ms)",
-               (now - link_down_since) / 1000);
+      ESP_LOGW(TAG, "FAILOVER,to Wi-Fi (%s %" PRId64 " ms)", reason, lost_ms);
       continue;
     }
     /* On Wi-Fi: back once wired gPTP has been good for the hold-off. */
@@ -121,6 +145,8 @@ static void failover_task(void *arg) {
       continue;
     on_wifi = false;
     link_down_since = 0;
+    wired_bad_since = 0;
+    seen_good = true;
     esp_avb_failover_use_wifi(false);
     ESP_LOGW(TAG, "FAILOVER,back to Ethernet");
   }
