@@ -84,6 +84,23 @@ menu "AVB Example Configuration"
         range 0 600
         default 15
 
+    config EXAMPLE_WIFI_FAILOVER_STANDBY_CADENCE_MS
+        int "Wi-Fi time sessions while wired gPTP is good (ms between them)"
+        depends on EXAMPLE_WIFI_FAILOVER_STANDBY
+        range 0 10000
+        default 1000
+        help
+            While wired gPTP is good and control traffic is on Ethernet, the
+            coprocessor's time engine runs one FTM session per this many ms
+            instead of every 125 ms. One ESP access point's responder
+            serves only a few stations at 8 sessions a second, so a standby
+            station at full rate takes a slot from stations that depend on
+            Wi-Fi time. The engine is back at 125 ms within one session
+            interval of wired gPTP going bad or control moving to Wi-Fi.
+            esp_ptp counts Wi-Fi time fresh for 3 s, so standby time stays
+            ready; its bias against wired is learned more slowly. 0 keeps
+            the engine at 125 ms.
+
     config EXAMPLE_WIFI_FAILOVER_TEST_LINK
         bool "Test: power the Ethernet PHY down 5 min in every 7"
         depends on EXAMPLE_WIFI_FAILOVER_STANDBY

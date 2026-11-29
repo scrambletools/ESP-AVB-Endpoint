@@ -82,6 +82,34 @@ static bool wired_good(void) {
          status.as_capable && !status.external_holding;
 }
 
+/* The coprocessor's Wi-Fi time sessions: the standby cadence while wired
+ * gPTP is good and control is on Ethernet, the engine's default otherwise.
+ * Sent on every change and again every CADENCE_RESEND_US, so a coprocessor
+ * that restarted (back at its default) gets it too. */
+#define CADENCE_RESEND_US (10 * 1000 * 1000LL)
+/* Standby only after wired gPTP has been good this long: a blip of a few
+ * seconds otherwise flipped the cadence back and forth. */
+#define CADENCE_STANDBY_AFTER_US (10 * 1000 * 1000LL)
+static void update_cadence(bool wired_holds, int64_t now) {
+  static int requested = -1;
+  static int64_t sent_at, holds_since;
+  if (!wired_holds)
+    holds_since = 0;
+  else if (!holds_since)
+    holds_since = now;
+  bool standby = holds_since && now - holds_since >= CADENCE_STANDBY_AFTER_US;
+  int cadence = standby ? CONFIG_EXAMPLE_WIFI_FAILOVER_STANDBY_CADENCE_MS : 0;
+  if (cadence == requested && now - sent_at < CADENCE_RESEND_US)
+    return;
+  if (hosted_avb_wifi_time_set_cadence((uint16_t)cadence) != ESP_OK)
+    return;
+  if (cadence != requested)
+    ESP_LOGI(TAG, "FAILOVER,Wi-Fi time sessions %s", standby ? "at standby cadence"
+                                                             : "every 125 ms");
+  requested = cadence;
+  sent_at = now;
+}
+
 static void failover_task(void *arg) {
   bool on_wifi = false, no_path_logged = false, seen_good = false;
   int64_t link_down_since = 0, good_since = 0, wired_bad_since = 0;
@@ -89,6 +117,7 @@ static void failover_task(void *arg) {
     vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     int64_t now = esp_timer_get_time();
     bool link = ptpd_port_link_up(0);
+    update_cadence(!on_wifi && wired_good(), now);
     if (!on_wifi) {
       const char *reason = NULL;
       int64_t lost_ms = 0;
