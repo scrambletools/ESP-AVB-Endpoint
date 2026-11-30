@@ -59,8 +59,10 @@
 #else
 #error "The video stream needs this camera mode's size and rate"
 #endif
-/* Capture to push, the JPEG encode included (20.4 ms mean at 1080p). */
-#define CAMERA_VIDEO_LATENCY_US 30000
+/* The encode allowance, capture to push: 21-23 ms measured at 1080p
+ * while streaming, 26 ms at most. With one frame interval to send and
+ * Class A's 2 ms max transit, presentation lands at capture + 60 ms. */
+#define CAMERA_VIDEO_LATENCY_US 24667
 #endif
 
 static const char *TAG = "camera";
