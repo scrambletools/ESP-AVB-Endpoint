@@ -20,6 +20,7 @@
  */
 #include "failover.h"
 
+#include <hosted_avb_clock_link.h>
 #include <hosted_avb_wifi_time.h>
 #include <inttypes.h>
 
@@ -110,6 +111,38 @@ static void update_cadence(bool wired_holds, int64_t now) {
   sent_at = now;
 }
 
+#if CONFIG_HOSTED_AVB_CLOCK_LINK
+/* The coprocessor stopped answering the host (seen: under a stream to the
+ * station its Wi-Fi receive path wedged, and esp-hosted's requests, the
+ * clock link and Wi-Fi time all went quiet for good). Only a reset brings
+ * it back, which the coprocessor gets as this board boots. Carrying the
+ * entity, nothing works without it, so restart at once; as the standby,
+ * restart once no stream runs rather than cut the wired audio. */
+#define COPRO_QUIET_LIMIT_US (30 * 1000 * 1000LL)
+
+static void copro_watchdog(bool on_wifi) {
+  static bool waiting_logged;
+  int64_t quiet_us = hosted_avb_clock_link_quiet_us();
+  if (quiet_us < COPRO_QUIET_LIMIT_US) {
+    waiting_logged = false;
+    return;
+  }
+  if (on_wifi || !esp_avb_busy()) {
+    ESP_LOGE(TAG, "FAILOVER,coprocessor silent %" PRId64 " s %s; restarting "
+                  "to reset it",
+             quiet_us / 1000000,
+             on_wifi ? "while it carries the entity" : "with no stream");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_avb_restart();
+  }
+  if (!waiting_logged)
+    ESP_LOGW(TAG, "FAILOVER,coprocessor silent %" PRId64 " s, no standby; "
+                  "restarting once no stream runs",
+             quiet_us / 1000000);
+  waiting_logged = true;
+}
+#endif
+
 static void failover_task(void *arg) {
   bool on_wifi = false, no_path_logged = false, seen_good = false;
   int64_t link_down_since = 0, good_since = 0, wired_bad_since = 0;
@@ -118,6 +151,9 @@ static void failover_task(void *arg) {
     int64_t now = esp_timer_get_time();
     bool link = ptpd_port_link_up(0);
     update_cadence(!on_wifi && wired_good(), now);
+#if CONFIG_HOSTED_AVB_CLOCK_LINK
+    copro_watchdog(on_wifi);
+#endif
     if (!on_wifi) {
       const char *reason = NULL;
       int64_t lost_ms = 0;
