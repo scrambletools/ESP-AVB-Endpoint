@@ -2,15 +2,17 @@
  * Copyright 2026 Scramble Tools
  * License: MIT
  *
- * MIPI CSI camera bring-up (EXAMPLE_CAMERA).
+ * MIPI CSI camera (EXAMPLE_CAMERA).
  *
  * esp_video finds the sensor over SCCB and runs it through the P4's ISP;
- * /dev/video0 then gives frames V4L2-style. This captures continuously
- * into memory-mapped buffers and logs, every CAMERA_REPORT_S seconds, the
- * frames received, the frame rate, the frame size and a coarse level (the
- * mean of bytes sampled across the frame), so a covered or dark sensor
- * shows up. The frames are not used yet; encoding and the AVB video
- * stream build on this.
+ * /dev/video0 then gives YUV 4:2:0 frames V4L2-style, captured into
+ * memory-mapped PSRAM buffers. With an encoder selected, each frame goes
+ * straight from its capture buffer into the hardware H.264 encoder
+ * (/dev/video11) or JPEG encoder (/dev/video10), no copy, and the
+ * encoded frame is handed to camera_encoded(). Every CAMERA_REPORT_S
+ * seconds a CAMERA line logs the frame rate, frame sizes, bitrate and
+ * encode time; for H.264 it also names the NAL units of the first frames,
+ * to show SPS and PPS ahead of each IDR.
  */
 #include "camera.h"
 
@@ -33,6 +35,17 @@
 #define CAMERA_BUFFERS 3
 #define CAMERA_REPORT_S 5
 #define CAMERA_LEVEL_SAMPLES 256
+#define CAMERA_NAL_REPORT_FRAMES 3
+
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
+#define ENCODER_DEVICE ESP_VIDEO_H264_DEVICE_NAME
+#define ENCODER_FORMAT V4L2_PIX_FMT_H264
+#define ENCODER_NAME "H.264"
+#elif CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
+#define ENCODER_DEVICE ESP_VIDEO_JPEG_DEVICE_NAME
+#define ENCODER_FORMAT V4L2_PIX_FMT_JPEG
+#define ENCODER_NAME "MJPEG"
+#endif
 
 static const char *TAG = "camera";
 
@@ -51,6 +64,160 @@ static unsigned level_of(const uint8_t *frame, uint32_t length) {
   return sum / CAMERA_LEVEL_SAMPLES;
 }
 
+/* Per report window. */
+typedef struct {
+  uint32_t frames;
+  uint64_t bytes;
+  uint32_t max_bytes;
+  uint32_t key_frames;
+  int64_t encode_us;
+  int64_t max_encode_us;
+} camera_window_t;
+
+static camera_window_t s_window;
+static uint32_t s_encoded_total;
+
+#ifdef ENCODER_DEVICE
+/* H.264 Annex B: true for an IDR access unit; names its NAL units into
+ * names (types 7 SPS, 8 PPS, 5 IDR, 1 slice, 6 SEI) for the first
+ * frames. */
+static bool h264_scan(const uint8_t *data, uint32_t length, char *names,
+                      size_t size) {
+  bool idr = false;
+  size_t used = 0;
+  names[0] = 0;
+  for (uint32_t i = 0; i + 3 < length; i++) {
+    if (data[i] || data[i + 1] || data[i + 2] != 1)
+      continue;
+    uint8_t type = data[i + 3] & 0x1f;
+    if (type == 5)
+      idr = true;
+    if (used + 4 < size)
+      used += snprintf(names + used, size - used, "%s%u", used ? "," : "", type);
+    i += 3;
+  }
+  return idr;
+}
+
+/* The encoded frame (phase 1: stats only; the AVB video talker takes it
+ * from here later). capture_us is when the camera frame was dequeued. */
+static void camera_encoded(const uint8_t *data, uint32_t length,
+                           int64_t capture_us, int64_t encode_us) {
+  (void)capture_us;
+  bool key = true;
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
+  char names[48];
+  key = h264_scan(data, length, names, sizeof(names));
+  if (s_encoded_total < CAMERA_NAL_REPORT_FRAMES || (key && s_window.key_frames == 0))
+    ESP_LOGI(TAG, "CAMERA,frame %" PRIu32 ",%" PRIu32 " bytes,NAL %s%s",
+             s_encoded_total, length, names, key ? " (IDR)" : "");
+#endif
+  s_encoded_total++;
+  s_window.frames++;
+  s_window.bytes += length;
+  if (length > s_window.max_bytes)
+    s_window.max_bytes = length;
+  if (key)
+    s_window.key_frames++;
+  s_window.encode_us += encode_us;
+  if (encode_us > s_window.max_encode_us)
+    s_window.max_encode_us = encode_us;
+}
+
+typedef struct {
+  int fd;
+  uint8_t *capture_buffer;
+  uint32_t capture_length;
+} camera_encoder_t;
+
+static bool encoder_set(int fd, uint32_t id, int32_t value) {
+  struct v4l2_ext_control control = {.id = id, .value = value};
+  struct v4l2_ext_controls controls = {
+      .ctrl_class = V4L2_CTRL_ID2CLASS(id), .count = 1, .controls = &control};
+  return ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls) == 0;
+}
+
+static bool encoder_open(camera_encoder_t *encoder, uint32_t width,
+                         uint32_t height) {
+  encoder->fd = open(ENCODER_DEVICE, O_RDONLY);
+  if (encoder->fd < 0) {
+    ESP_LOGE(TAG, "CAMERA,open %s failed", ENCODER_DEVICE);
+    return false;
+  }
+  int fd = encoder->fd;
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
+  /* The maximum first: the driver keeps min <= max. */
+  if (!encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_CAMERA_H264_GOP) ||
+      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_BITRATE, CONFIG_EXAMPLE_CAMERA_H264_BITRATE) ||
+      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, CONFIG_EXAMPLE_CAMERA_H264_MAX_QP) ||
+      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, CONFIG_EXAMPLE_CAMERA_H264_MIN_QP))
+    ESP_LOGW(TAG, "CAMERA,H.264 IDR period, bitrate or QP range not set");
+#else
+  if (!encoder_set(fd, V4L2_CID_JPEG_COMPRESSION_QUALITY, CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY) ||
+      !encoder_set(fd, V4L2_CID_JPEG_CHROMA_SUBSAMPLING, V4L2_JPEG_CHROMA_SUBSAMPLING_420))
+    ESP_LOGW(TAG, "CAMERA,JPEG quality or subsampling not set");
+#endif
+  struct v4l2_format input = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+                              .fmt.pix = {.width = width,
+                                          .height = height,
+                                          .pixelformat = V4L2_PIX_FMT_YUV420}};
+  struct v4l2_format output = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                               .fmt.pix = {.width = width,
+                                           .height = height,
+                                           .pixelformat = ENCODER_FORMAT}};
+  struct v4l2_requestbuffers in_request = {
+      .count = 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
+  struct v4l2_requestbuffers out_request = {
+      .count = 1, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+  if (ioctl(fd, VIDIOC_S_FMT, &input) != 0 || ioctl(fd, VIDIOC_REQBUFS, &in_request) != 0 ||
+      ioctl(fd, VIDIOC_S_FMT, &output) != 0 || ioctl(fd, VIDIOC_REQBUFS, &out_request) != 0) {
+    ESP_LOGE(TAG, "CAMERA,%s encoder formats or buffers refused", ENCODER_NAME);
+    return false;
+  }
+  struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                               .memory = V4L2_MEMORY_MMAP, .index = 0};
+  if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) != 0)
+    return false;
+  encoder->capture_length = buffer.length;
+  encoder->capture_buffer = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, fd, buffer.m.offset);
+  int type_out = V4L2_BUF_TYPE_VIDEO_OUTPUT, type_cap = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (!encoder->capture_buffer || ioctl(fd, VIDIOC_QBUF, &buffer) != 0 ||
+      ioctl(fd, VIDIOC_STREAMON, &type_cap) != 0 ||
+      ioctl(fd, VIDIOC_STREAMON, &type_out) != 0) {
+    ESP_LOGE(TAG, "CAMERA,%s encoder not started", ENCODER_NAME);
+    return false;
+  }
+  ESP_LOGI(TAG, "CAMERA,%s encoder on, %" PRIu32 "x%" PRIu32 ", output buffer %" PRIu32 " bytes",
+           ENCODER_NAME, width, height, encoder->capture_length);
+  return true;
+}
+
+/* One raw frame through the encoder; false on a failure. */
+static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t length,
+                        int64_t capture_us) {
+  int fd = encoder->fd;
+  int64_t start = esp_timer_get_time();
+  struct v4l2_buffer in = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+                           .memory = V4L2_MEMORY_USERPTR,
+                           .index = 0,
+                           .m.userptr = (unsigned long)frame,
+                           .length = length};
+  if (ioctl(fd, VIDIOC_QBUF, &in) != 0)
+    return false;
+  struct v4l2_buffer out = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+  bool ok = ioctl(fd, VIDIOC_DQBUF, &out) == 0;
+  struct v4l2_buffer done = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
+  ok = ioctl(fd, VIDIOC_DQBUF, &done) == 0 && ok;
+  if (ok && (out.flags & V4L2_BUF_FLAG_DONE) && out.bytesused)
+    camera_encoded(encoder->capture_buffer, out.bytesused, capture_us,
+                   esp_timer_get_time() - start);
+  out.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  out.memory = V4L2_MEMORY_MMAP;
+  return ioctl(fd, VIDIOC_QBUF, &out) == 0 && ok;
+}
+#endif /* ENCODER_DEVICE */
+
 static void camera_task(void *arg) {
   (void)arg;
   int fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
@@ -68,8 +235,8 @@ static void camera_task(void *arg) {
     ESP_LOGE(TAG, "CAMERA,no format");
     goto fail;
   }
-  /* The ISP turns the sensor's RAW into YUV 4:2:0, the H.264 encoder's
-   * input; keep the sensor's size. */
+  /* The ISP turns the sensor's RAW into YUV 4:2:0, both encoders' input;
+   * keep the sensor's size. */
   format.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
   if (ioctl(fd, VIDIOC_S_FMT, &format) != 0) {
     ESP_LOGW(TAG, "CAMERA,YUV 4:2:0 refused; keeping the default format");
@@ -88,6 +255,7 @@ static void camera_task(void *arg) {
     goto fail;
   }
   uint8_t *buffers[CAMERA_BUFFERS] = {0};
+  uint32_t lengths[CAMERA_BUFFERS] = {0};
   for (int i = 0; i < CAMERA_BUFFERS; i++) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP,
@@ -96,6 +264,7 @@ static void camera_task(void *arg) {
       ESP_LOGE(TAG, "CAMERA,buffer %d not found", i);
       goto fail;
     }
+    lengths[i] = buffer.length;
     buffers[i] = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED,
                       fd, buffer.m.offset);
     if (!buffers[i] || ioctl(fd, VIDIOC_QBUF, &buffer) != 0) {
@@ -103,6 +272,11 @@ static void camera_task(void *arg) {
       goto fail;
     }
   }
+#ifdef ENCODER_DEVICE
+  camera_encoder_t encoder = {.fd = -1};
+  if (!encoder_open(&encoder, format.fmt.pix.width, format.fmt.pix.height))
+    goto fail;
+#endif
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
     ESP_LOGE(TAG, "CAMERA,stream not started");
@@ -110,8 +284,8 @@ static void camera_task(void *arg) {
   }
   ESP_LOGI(TAG, "CAMERA,streaming into %d buffers", CAMERA_BUFFERS);
 
-  uint32_t frames = 0, total = 0, window_frames = 0, errors = 0;
-  uint64_t window_bytes = 0;
+  uint32_t captured = 0, window_captured = 0, errors = 0;
+  uint64_t window_raw_bytes = 0;
   unsigned level = 0;
   int64_t window_start = esp_timer_get_time();
   for (;;) {
@@ -122,27 +296,45 @@ static void camera_task(void *arg) {
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
-    if (buffer.flags & V4L2_BUF_FLAG_DONE) {
-      frames++;
-      window_frames++;
-      window_bytes += buffer.bytesused;
-      if (buffer.index < CAMERA_BUFFERS && window_frames == 1)
+    int64_t capture_us = esp_timer_get_time();
+    if ((buffer.flags & V4L2_BUF_FLAG_DONE) && buffer.index < CAMERA_BUFFERS) {
+      captured++;
+      window_captured++;
+      window_raw_bytes += buffer.bytesused;
+      if (window_captured == 1)
         level = level_of(buffers[buffer.index], buffer.bytesused);
+#ifdef ENCODER_DEVICE
+      if (!encoder_run(&encoder, buffers[buffer.index], lengths[buffer.index], capture_us))
+        errors++;
+#endif
     }
     if (ioctl(fd, VIDIOC_QBUF, &buffer) != 0)
       errors++;
     int64_t now = esp_timer_get_time();
-    if (now - window_start >= CAMERA_REPORT_S * 1000000LL) {
-      total += window_frames;
-      uint32_t tenths = (uint32_t)(window_frames * 10000000LL / (now - window_start));
+    int64_t span = now - window_start;
+    if (span >= CAMERA_REPORT_S * 1000000LL) {
+      uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
+#ifdef ENCODER_DEVICE
+      uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
+      uint32_t encoded = s_window.frames ? s_window.frames : 1;
+      ESP_LOGI(TAG,
+               "CAMERA,%s,captured %" PRIu32 ",%" PRIu32 ".%" PRIu32 " fps,level %u,encoded %" PRIu32
+               ",%" PRIu32 " kbit/s,mean %" PRIu32 " bytes,peak %" PRIu32 " bytes,key frames %" PRIu32
+               ",encode mean %" PRId64 " us max %" PRId64 " us,errors %" PRIu32,
+               ENCODER_NAME, captured, tenths / 10, tenths % 10, level, s_window.frames, kbps,
+               (uint32_t)(s_window.bytes / encoded), s_window.max_bytes, s_window.key_frames,
+               s_window.encode_us / encoded, s_window.max_encode_us, errors);
+      memset(&s_window, 0, sizeof(s_window));
+#else
       ESP_LOGI(TAG,
                "CAMERA,frames %" PRIu32 ",%" PRIu32 ".%" PRIu32 " fps,%" PRIu32
                " bytes a frame,level %u,errors %" PRIu32,
-               total, tenths / 10, tenths % 10,
-               window_frames ? (uint32_t)(window_bytes / window_frames) : 0, level,
+               captured, tenths / 10, tenths % 10,
+               window_captured ? (uint32_t)(window_raw_bytes / window_captured) : 0, level,
                errors);
-      window_frames = 0;
-      window_bytes = 0;
+#endif
+      window_captured = 0;
+      window_raw_bytes = 0;
       window_start = now;
     }
   }
@@ -168,17 +360,25 @@ esp_err_t camera_start(void) {
       .reset_pin = CONFIG_EXAMPLE_CAMERA_RESET_PIN,
       .pwdn_pin = CONFIG_EXAMPLE_CAMERA_PWDN_PIN,
   };
-  static const esp_video_init_config_t config = {.csi = &csi};
+#if CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE
+  static const esp_video_init_jpeg_enc_config_t jpeg = {.enc_handle = NULL};
+#endif
+  static const esp_video_init_config_t config = {
+      .csi = &csi,
+#if CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE
+      .jpeg_enc = &jpeg,
+#endif
+  };
   esp_err_t err = esp_video_init(&config);
   if (err != ESP_OK) {
-    ESP_LOGE(TAG, "CAMERA,no sensor found (SCCB port %d, SCL %d, SDA %d): %s",
+    ESP_LOGE(TAG, "CAMERA,esp_video_init failed (SCCB port %d, SCL %d, SDA %d): %s",
              CONFIG_EXAMPLE_CAMERA_SCCB_PORT, CONFIG_EXAMPLE_CAMERA_SCCB_SCL,
              CONFIG_EXAMPLE_CAMERA_SCCB_SDA, esp_err_to_name(err));
     return err;
   }
   /* Core 0 at a low priority: the AVB talker's busy-waiting task holds
    * core 1 while a stream plays. */
-  if (xTaskCreatePinnedToCore(camera_task, "camera", 4096, NULL, 2, NULL, 0) !=
+  if (xTaskCreatePinnedToCore(camera_task, "camera", 6144, NULL, 2, NULL, 0) !=
       pdPASS)
     return ESP_ERR_NO_MEM;
   return ESP_OK;

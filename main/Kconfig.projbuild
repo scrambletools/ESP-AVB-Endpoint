@@ -435,6 +435,69 @@ menu "AVB Example Configuration"
         depends on EXAMPLE_CAMERA
         default -1
 
+    choice EXAMPLE_CAMERA_ENCODE
+        prompt "Camera encoding"
+        depends on EXAMPLE_CAMERA
+        default EXAMPLE_CAMERA_ENCODE_H264
+        help
+            Each captured frame goes straight into the chosen hardware
+            encoder. The encoder's device must be on in esp_video
+            (ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE or
+            ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE).
+
+        config EXAMPLE_CAMERA_ENCODE_NONE
+            bool "None (capture only)"
+        config EXAMPLE_CAMERA_ENCODE_H264
+            bool "H.264 (hardware encoder)"
+        config EXAMPLE_CAMERA_ENCODE_MJPEG
+            bool "MJPEG (hardware JPEG encoder)"
+    endchoice
+
+    config EXAMPLE_CAMERA_H264_BITRATE
+        int "H.264 bitrate (bit/s)"
+        depends on EXAMPLE_CAMERA_ENCODE_H264
+        range 250000 25000000
+        default 8000000
+
+    config EXAMPLE_CAMERA_H264_GOP
+        int "H.264 IDR period (frames)"
+        depends on EXAMPLE_CAMERA_ENCODE_H264
+        range 1 120
+        default 30
+        help
+            Frames from one IDR to the next. 30 is just under a second at
+            the OV5647's 32.4 fps, so a listener that joins late gets a
+            picture within a second.
+
+    config EXAMPLE_CAMERA_H264_MIN_QP
+        int "H.264 minimum QP"
+        depends on EXAMPLE_CAMERA_ENCODE_H264
+        range 0 51
+        default 20
+        help
+            With esp_video's default QP range (25 to 26) the quantizer is
+            pinned and the bitrate is whatever the picture needs (about
+            120 Mbit/s at 1080p); a wide range lets rate control meet
+            EXAMPLE_CAMERA_H264_BITRATE.
+
+    config EXAMPLE_CAMERA_H264_MAX_QP
+        int "H.264 maximum QP"
+        depends on EXAMPLE_CAMERA_ENCODE_H264
+        range 0 51
+        default 44
+
+    config EXAMPLE_CAMERA_MJPEG_QUALITY
+        int "JPEG quality (1-100)"
+        depends on EXAMPLE_CAMERA_ENCODE_MJPEG
+        range 1 100
+        default 30
+        help
+            The bitrate follows the quality. Measured on an OV5647 at
+            1920x1080 and 32.4 fps: quality 30 gives about 234 KB a frame
+            (61 Mbit/s), inside a Class B reservation on a 100 Mbit/s
+            port; quality 60 gives about 433 KB (112 Mbit/s), more than
+            the port carries.
+
     config EXAMPLE_AVB_WIFI_SSID
         string "Wi-Fi network a station joins"
         default "ESP-AVB-Bridge"
