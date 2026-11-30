@@ -47,6 +47,22 @@
 #define ENCODER_NAME "MJPEG"
 #endif
 
+#if CAMERA_VIDEO_STREAM
+#include "esp_avb.h"
+
+/* The stream format carries the frame size, which esp_avb needs before
+ * the camera starts: the sensor mode's. */
+#if CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW10_1920X1080_30FPS
+#define CAMERA_VIDEO_WIDTH 1920
+#define CAMERA_VIDEO_HEIGHT 1080
+#define CAMERA_VIDEO_FPS 30
+#else
+#error "The video stream needs this camera mode's size and rate"
+#endif
+/* Capture to push, the JPEG encode included (20.4 ms mean at 1080p). */
+#define CAMERA_VIDEO_LATENCY_US 30000
+#endif
+
 static const char *TAG = "camera";
 
 static void fourcc(uint32_t format, char out[5]) {
@@ -77,7 +93,33 @@ typedef struct {
 static camera_window_t s_window;
 static uint32_t s_encoded_total;
 
+#if CAMERA_VIDEO_STREAM
+/* Frames handed to esp_avb per report window: queued, refused while the
+ * stream is not streaming, and dropped (queue full or not carried). */
+typedef struct {
+  uint32_t queued;
+  uint32_t not_streaming;
+  uint32_t dropped;
+} camera_video_window_t;
+
+static camera_video_window_t s_video_window;
+
+esp_err_t camera_video_register(void) {
+  static const esp_avb_video_source_t source = {
+      .codecs = ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_MJPEG),
+      .codec = ESP_AVB_VIDEO_CODEC_MJPEG,
+      .width = CAMERA_VIDEO_WIDTH,
+      .height = CAMERA_VIDEO_HEIGHT,
+      .mjpeg_type = 1, /* the encoder is set to 4:2:0 */
+      .frame_interval_us = 1000000 / CAMERA_VIDEO_FPS,
+      .latency_us = CAMERA_VIDEO_LATENCY_US,
+  };
+  return esp_avb_video_register(&source);
+}
+#endif
+
 #ifdef ENCODER_DEVICE
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
 /* H.264 Annex B: true for an IDR access unit; names its NAL units into
  * names (types 7 SPS, 8 PPS, 5 IDR, 1 slice, 6 SEI) for the first
  * frames. */
@@ -98,13 +140,88 @@ static bool h264_scan(const uint8_t *data, uint32_t length, char *names,
   }
   return idr;
 }
+#endif
 
-/* The encoded frame (phase 1: stats only; the AVB video talker takes it
- * from here later). capture_us is when the camera frame was dequeued. */
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
+/* RFC 2435 carries a JPEG's scan with its quantization tables but assumes
+ * the standard Huffman tables (ITU T.81 Annex K) and gives the type from
+ * the sampling, so log what the encoder writes: the markers in order, each
+ * DQT's precision and id, SOF0's size and sampling factors, whether each
+ * DHT has the standard code-length counts, and any restart interval. */
+static void jpeg_probe(const uint8_t *data, uint32_t length) {
+  static const uint8_t standard_bits[4][16] = {
+      {0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0},        /* DC luma */
+      {0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0},        /* DC chroma */
+      {0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d},     /* AC luma */
+      {0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77},     /* AC chroma */
+  };
+  char line[192];
+  size_t used = 0;
+  uint32_t i = 2;
+  if (length < 4 || data[0] != 0xff || data[1] != 0xd8) {
+    ESP_LOGW(TAG, "CAMERA,JPEG without SOI");
+    return;
+  }
+  while (i + 4 <= length && data[i] == 0xff) {
+    uint8_t marker = data[i + 1];
+    uint32_t size = ((uint32_t)data[i + 2] << 8) | data[i + 3];
+    const uint8_t *body = data + i + 4;
+    if (used + 40 < sizeof(line))
+      used += snprintf(line + used, sizeof(line) - used, "%s%02X", used ? " " : "", marker);
+    if (marker == 0xdb) {
+      for (uint32_t j = 0; j + 1 <= size - 2; j += 1 + ((body[j] >> 4) ? 128 : 64))
+        ESP_LOGI(TAG, "CAMERA,JPEG DQT precision %u id %u", body[j] >> 4, body[j] & 15);
+    } else if (marker == 0xc0) {
+      unsigned components = body[5];
+      ESP_LOGI(TAG, "CAMERA,JPEG SOF0 %ux%u, %u components", (body[3] << 8) | body[4],
+               (body[1] << 8) | body[2], components);
+      for (unsigned c = 0; c < components && c < 3; c++)
+        ESP_LOGI(TAG, "CAMERA,JPEG component %u sampling %ux%u table %u", body[6 + 3 * c],
+                 body[7 + 3 * c] >> 4, body[7 + 3 * c] & 15, body[8 + 3 * c]);
+    } else if (marker == 0xc4) {
+      for (uint32_t j = 0; j + 17 <= size - 2;) {
+        unsigned table_class = body[j] >> 4, id = body[j] & 15, values = 0;
+        for (int b = 0; b < 16; b++)
+          values += body[j + 1 + b];
+        int which = table_class * 2 + (id ? 1 : 0);
+        bool standard = which < 4 && memcmp(body + j + 1, standard_bits[which], 16) == 0;
+        ESP_LOGI(TAG, "CAMERA,JPEG DHT class %u id %u, %u codes, %s", table_class, id, values,
+                 standard ? "standard" : "NOT standard");
+        j += 17 + values;
+      }
+    } else if (marker == 0xdd) {
+      ESP_LOGI(TAG, "CAMERA,JPEG DRI restart interval %u", (body[0] << 8) | body[1]);
+    } else if (marker == 0xda) {
+      break; /* scan data follows */
+    }
+    i += 2 + size;
+  }
+  ESP_LOGI(TAG, "CAMERA,JPEG markers %s, header %" PRIu32 " of %" PRIu32 " bytes", line, i, length);
+}
+#endif
+
+/* The encoded frame: counted for the stats and, with the video stream,
+ * handed to esp_avb, which copies it before the encoder's buffer is
+ * queued again. capture_us is when the camera frame was dequeued. */
 static void camera_encoded(const uint8_t *data, uint32_t length,
                            int64_t capture_us, int64_t encode_us) {
-  (void)capture_us;
   bool key = true;
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
+  if (s_encoded_total == 1)
+    jpeg_probe(data, length);
+#endif
+#if CAMERA_VIDEO_STREAM
+  esp_err_t pushed = esp_avb_video_push(ESP_AVB_VIDEO_CODEC_MJPEG, data, length,
+                                        capture_us, ESP_AVB_VIDEO_FLAG_KEY_FRAME);
+  if (pushed == ESP_OK)
+    s_video_window.queued++;
+  else if (pushed == ESP_ERR_INVALID_STATE)
+    s_video_window.not_streaming++;
+  else
+    s_video_window.dropped++;
+#else
+  (void)capture_us;
+#endif
 #if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
   char names[48];
   key = h264_scan(data, length, names, sizeof(names));
@@ -325,6 +442,12 @@ static void camera_task(void *arg) {
                (uint32_t)(s_window.bytes / encoded), s_window.max_bytes, s_window.key_frames,
                s_window.encode_us / encoded, s_window.max_encode_us, errors);
       memset(&s_window, 0, sizeof(s_window));
+#if CAMERA_VIDEO_STREAM
+      ESP_LOGI(TAG,
+               "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32,
+               s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped);
+      memset(&s_video_window, 0, sizeof(s_video_window));
+#endif
 #else
       ESP_LOGI(TAG,
                "CAMERA,frames %" PRIu32 ",%" PRIu32 ".%" PRIu32 " fps,%" PRIu32
