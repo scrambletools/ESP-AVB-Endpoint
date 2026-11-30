@@ -397,9 +397,11 @@ menu "AVB Example Configuration"
         help
             Starts a MIPI CSI camera through esp_video and the P4's ISP,
             and logs its frame rate, frame size and level every 5 s
-            ("CAMERA," lines in the ATDECC log). With the MJPEG encoder
-            and ESP_AVB_VIDEO the frames go out as esp_avb's video stream
-            (Stream Output 2), and the build is a talker. The sensor
+            ("CAMERA," lines in the ATDECC log). With an encoder (MJPEG
+            or H.264) and ESP_AVB_VIDEO the frames go out as esp_avb's
+            video stream (Stream Output 2), and the build is a talker.
+            The sensor mode sets the stream's size and rate (1920x1080 or
+            1280x960 binned for the OV5647). The sensor
             driver comes from esp_cam_sensor (e.g. CAMERA_OV5647 and one
             of its modes). esp_video is fetched only with this on.
 

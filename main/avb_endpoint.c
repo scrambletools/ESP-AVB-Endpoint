@@ -233,7 +233,8 @@ static void start_ethernet_endpoint(void) {
 #endif
 
 #if CAMERA_VIDEO_STREAM
-  /* The camera's MJPEG frames go out as Stream Output 2, a talker's. */
+  /* The camera's encoded frames (MJPEG or H.264) go out as Stream Output
+   * 2, a talker's. */
   avb_config.talker = true;
   esp_err_t video_err = camera_video_register();
   if (video_err != ESP_OK)
