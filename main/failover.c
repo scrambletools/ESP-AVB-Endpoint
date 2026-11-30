@@ -268,7 +268,10 @@ void failover_start(esp_eth_handle_t eth) {
     ESP_LOGE(TAG, "No test task");
 #else
   ptpd_external_set_mode(PTP_EXTERNAL_STANDBY);
-  if (xTaskCreate(failover_task, "failover", 3072, NULL, 3, NULL) != pdPASS) {
+  /* Core 0: unpinned, a low priority task sits behind a talker's
+   * busy-waiting task on core 1 while a stream plays. */
+  if (xTaskCreatePinnedToCore(failover_task, "failover", 3072, NULL, 3, NULL,
+                              0) != pdPASS) {
     ESP_LOGE(TAG, "No failover task");
     return;
   }
