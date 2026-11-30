@@ -14,6 +14,12 @@ dependencies:
     rules:
       - if: "target in [esp32p4]"
       - if: "$CONFIG{EXAMPLE_WIFI_COPROCESSOR} == True"
+  # Only the MIPI CSI camera (EXAMPLE_CAMERA) uses esp_video.
+  espressif/esp_video:
+    version: "2.6.*"
+    rules:
+      - if: "target in [esp32p4]"
+      - if: "$CONFIG{EXAMPLE_CAMERA} == True"
   # Only the echo cancellation test path (EXAMPLE_AVB_AEC) uses ESP-SR.
   espressif/esp-sr:
     version: "2.6.2"

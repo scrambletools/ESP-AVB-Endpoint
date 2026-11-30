@@ -66,6 +66,9 @@
 #if CONFIG_EXAMPLE_WIFI_COPROCESSOR_STATION
 #include "copro_station.h"
 #endif
+#if CONFIG_EXAMPLE_CAMERA
+#include "camera.h"
+#endif
 #if CONFIG_HOSTED_AVB_CLOCK_LINK
 #include <hosted_avb_clock_link.h>
 #endif
@@ -250,6 +253,11 @@ static void start_ethernet_endpoint(void) {
 #endif
 #if CONFIG_EXAMPLE_WIFI_FAILOVER
   failover_start(s_eth_handle);
+#endif
+#if CONFIG_EXAMPLE_CAMERA
+  esp_err_t camera_err = camera_start();
+  if (camera_err != ESP_OK)
+    ESP_LOGE(TAG, "Camera not started: %s", esp_err_to_name(camera_err));
 #endif
 }
 

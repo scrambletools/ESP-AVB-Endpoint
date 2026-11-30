@@ -15,6 +15,11 @@ if(CONFIG_EXAMPLE_WIFI_FAILOVER)
     list(APPEND srcs "failover.c")
 endif()
 
+# MIPI CSI camera bring-up (EXAMPLE_CAMERA); esp_video is fetched only with it.
+if(CONFIG_EXAMPLE_CAMERA)
+    list(APPEND srcs "camera.c")
+endif()
+
 # Status OLED is optional hardware; compile it only when selected.
 if(CONFIG_EXAMPLE_AVB_OLED_DISPLAY)
     list(APPEND srcs "avb_endpoint_oled.c")

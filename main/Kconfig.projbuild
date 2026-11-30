@@ -390,6 +390,51 @@ menu "AVB Example Configuration"
             bool "128x32"
     endchoice
 
+    config EXAMPLE_CAMERA
+        bool "MIPI CSI camera (bring-up)"
+        depends on IDF_TARGET_ESP32P4
+        default n
+        help
+            Starts a MIPI CSI camera through esp_video and the P4's ISP,
+            and logs its frame rate, frame size and level every 5 s
+            ("CAMERA," lines in the ATDECC log). The first step toward
+            video over AVB; the frames are not streamed yet. The sensor
+            driver comes from esp_cam_sensor (e.g. CAMERA_OV5647 and one
+            of its modes). esp_video is fetched only with this on.
+
+    config EXAMPLE_CAMERA_SCCB_PORT
+        int "Camera SCCB I2C port"
+        depends on EXAMPLE_CAMERA
+        range 0 1
+        default 1
+        help
+            The I2C port for the sensor's SCCB control bus. Port 1 leaves
+            port 0 to a codec.
+
+    config EXAMPLE_CAMERA_SCCB_SCL
+        int "Camera SCCB SCL GPIO"
+        depends on EXAMPLE_CAMERA
+        default 8
+        help
+            GPIO8 on the Waveshare ESP32-P4-ETH camera connector.
+
+    config EXAMPLE_CAMERA_SCCB_SDA
+        int "Camera SCCB SDA GPIO"
+        depends on EXAMPLE_CAMERA
+        default 7
+        help
+            GPIO7 on the Waveshare ESP32-P4-ETH camera connector.
+
+    config EXAMPLE_CAMERA_RESET_PIN
+        int "Camera reset GPIO (-1 for none)"
+        depends on EXAMPLE_CAMERA
+        default -1
+
+    config EXAMPLE_CAMERA_PWDN_PIN
+        int "Camera power-down GPIO (-1 for none)"
+        depends on EXAMPLE_CAMERA
+        default -1
+
     config EXAMPLE_AVB_WIFI_SSID
         string "Wi-Fi network a station joins"
         default "ESP-AVB-Bridge"
