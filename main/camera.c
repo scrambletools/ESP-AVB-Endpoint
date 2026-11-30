@@ -254,6 +254,80 @@ static bool encoder_set(int fd, uint32_t id, int32_t value) {
   return ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls) == 0;
 }
 
+#if CAMERA_VIDEO_STREAM
+/* JPEG rate control: keeps frames inside what the video stream's
+ * reservation carries in one frame period (esp_avb_video_frame_budget),
+ * so a busy scene comes out softer instead of dropped. A frame at
+ * CAMERA_RATE_HIGH_PERCENT of the budget or more steps the quality down
+ * at once, one step more for each further CAMERA_RATE_STEP_PERCENT.
+ * CAMERA_RATE_RAISE_FRAMES frames in a row under CAMERA_RATE_LOW_PERCENT
+ * step it back up, never above EXAMPLE_CAMERA_MJPEG_QUALITY. The encoder
+ * takes the new quality from the next frame. */
+#define CAMERA_RATE_HIGH_PERCENT 90
+#define CAMERA_RATE_STEP_PERCENT 5
+#define CAMERA_RATE_MAX_STEP 8
+#define CAMERA_RATE_LOW_PERCENT 80
+#define CAMERA_RATE_RAISE_FRAMES 16
+#define CAMERA_RATE_MIN_QUALITY 5
+
+typedef struct {
+  int quality;
+  uint32_t calm_frames;
+  bool set_failed;
+  /* Per report window. */
+  int lowest_quality;
+  uint32_t steps_down, steps_up;
+  uint32_t peak_percent;
+} camera_rate_t;
+
+static camera_rate_t s_rate = {
+    .quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY,
+    .lowest_quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY,
+};
+
+static void camera_rate_control(int fd, uint32_t length) {
+  size_t budget = esp_avb_video_frame_budget();
+  if (budget == 0)
+    return;
+  uint32_t percent = (uint32_t)((uint64_t)length * 100 / budget);
+  if (percent > s_rate.peak_percent)
+    s_rate.peak_percent = percent;
+  int quality = s_rate.quality;
+  if (percent >= CAMERA_RATE_HIGH_PERCENT) {
+    int step = 1 + (int)(percent - CAMERA_RATE_HIGH_PERCENT) / CAMERA_RATE_STEP_PERCENT;
+    if (step > CAMERA_RATE_MAX_STEP)
+      step = CAMERA_RATE_MAX_STEP;
+    quality -= step;
+    if (quality < CAMERA_RATE_MIN_QUALITY)
+      quality = CAMERA_RATE_MIN_QUALITY;
+    s_rate.calm_frames = 0;
+  } else if (percent < CAMERA_RATE_LOW_PERCENT) {
+    if (++s_rate.calm_frames >= CAMERA_RATE_RAISE_FRAMES) {
+      s_rate.calm_frames = 0;
+      if (quality < CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY)
+        quality++;
+    }
+  } else {
+    s_rate.calm_frames = 0;
+  }
+  if (quality == s_rate.quality)
+    return;
+  if (!encoder_set(fd, V4L2_CID_JPEG_COMPRESSION_QUALITY, quality)) {
+    if (!s_rate.set_failed)
+      ESP_LOGW(TAG, "CAMERA,JPEG quality %d not set", quality);
+    s_rate.set_failed = true;
+    return;
+  }
+  if (quality < s_rate.quality)
+    s_rate.steps_down++;
+  else
+    s_rate.steps_up++;
+  s_rate.quality = quality;
+  if (quality < s_rate.lowest_quality)
+    s_rate.lowest_quality = quality;
+}
+#endif
+
 static bool encoder_open(camera_encoder_t *encoder, uint32_t width,
                          uint32_t height) {
   encoder->fd = open(ENCODER_DEVICE, O_RDONLY);
@@ -326,9 +400,13 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
   bool ok = ioctl(fd, VIDIOC_DQBUF, &out) == 0;
   struct v4l2_buffer done = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
   ok = ioctl(fd, VIDIOC_DQBUF, &done) == 0 && ok;
-  if (ok && (out.flags & V4L2_BUF_FLAG_DONE) && out.bytesused)
+  if (ok && (out.flags & V4L2_BUF_FLAG_DONE) && out.bytesused) {
     camera_encoded(encoder->capture_buffer, out.bytesused, capture_us,
                    esp_timer_get_time() - start);
+#if CAMERA_VIDEO_STREAM
+    camera_rate_control(fd, out.bytesused);
+#endif
+  }
   out.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   out.memory = V4L2_MEMORY_MMAP;
   return ioctl(fd, VIDIOC_QBUF, &out) == 0 && ok;
@@ -444,9 +522,17 @@ static void camera_task(void *arg) {
       memset(&s_window, 0, sizeof(s_window));
 #if CAMERA_VIDEO_STREAM
       ESP_LOGI(TAG,
-               "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32,
-               s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped);
+               "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
+               ",quality %d (lowest %d, down %" PRIu32 ", up %" PRIu32 "),peak %" PRIu32
+               "%% of budget %u bytes",
+               s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
+               s_rate.quality, s_rate.lowest_quality, s_rate.steps_down, s_rate.steps_up,
+               s_rate.peak_percent, (unsigned)esp_avb_video_frame_budget());
       memset(&s_video_window, 0, sizeof(s_video_window));
+      s_rate.lowest_quality = s_rate.quality;
+      s_rate.steps_down = 0;
+      s_rate.steps_up = 0;
+      s_rate.peak_percent = 0;
 #endif
 #else
       ESP_LOGI(TAG,

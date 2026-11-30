@@ -497,7 +497,10 @@ menu "AVB Example Configuration"
             1920x1080 and 32.4 fps: quality 30 gives about 234 KB a frame
             (61 Mbit/s), inside a Class B reservation on a 100 Mbit/s
             port; quality 60 gives about 433 KB (112 Mbit/s), more than
-            the port carries.
+            the port carries. While the frames go out as esp_avb's video
+            stream, this is the highest quality: rate control steps it
+            down when a busy scene's frames near what the reservation
+            carries in one frame period, and back up when they shrink.
 
     config EXAMPLE_AVB_WIFI_SSID
         string "Wi-Fi network a station joins"
