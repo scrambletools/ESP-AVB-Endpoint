@@ -34,12 +34,21 @@
 #include "ptp_external.h"
 #include "sdkconfig.h"
 
-#define POLL_MS 250
+/* A lost link is acted on within the debounce plus a poll: the switch
+ * withdraws the stream from its listeners about 1 s after the link goes,
+ * and the declaration over Wi-Fi must reach it first, or the listeners
+ * reserve again and the stream stops 0.8 s longer. */
+#define POLL_MS 50
 #define LINK_LOSS_DEBOUNCE_US (300 * 1000LL)
 /* Wired gPTP lost with the link still up (a switch that stopped
  * forwarding time, say), after it had been good since the link came up. */
 #define WIRED_LOSS_US (5 * 1000 * 1000LL)
 #define HOLD_OFF_US (CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S * 1000000LL)
+/* Wired gPTP drops for a moment every 3 s for about a minute after the
+ * link returns. Polled every 50 ms, each drop restarted the fail-back
+ * hold-off (back after 77 s, not 15) and the standby cadence, so a drop
+ * counts only once it has lasted this long. */
+#define WIRED_DIP_US (1000 * 1000LL)
 #define TEST_WIRED_S 120
 #define TEST_AWAY_S 300
 
@@ -146,11 +155,18 @@ static void copro_watchdog(bool on_wifi) {
 static void failover_task(void *arg) {
   bool on_wifi = false, no_path_logged = false, seen_good = false;
   int64_t link_down_since = 0, good_since = 0, wired_bad_since = 0;
+  int64_t wired_dip_since = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     int64_t now = esp_timer_get_time();
     bool link = ptpd_port_link_up(0);
-    update_cadence(!on_wifi && wired_good(), now);
+    bool good_now = wired_good();
+    if (good_now)
+      wired_dip_since = 0;
+    else if (!wired_dip_since)
+      wired_dip_since = now;
+    bool wired_holds = good_now || now - wired_dip_since < WIRED_DIP_US;
+    update_cadence(!on_wifi && wired_holds, now);
 #if CONFIG_HOSTED_AVB_CLOCK_LINK
     copro_watchdog(on_wifi);
 #endif
@@ -161,7 +177,7 @@ static void failover_task(void *arg) {
         link_down_since = 0;
         /* With the link up, wired gPTP that was good and has been lost
          * for a while is lost too. */
-        if (wired_good()) {
+        if (good_now) {
           seen_good = true;
           wired_bad_since = 0;
         } else if (seen_good) {
@@ -198,17 +214,20 @@ static void failover_task(void *arg) {
       ESP_LOGW(TAG, "FAILOVER,to Wi-Fi (%s %" PRId64 " ms)", reason, lost_ms);
       continue;
     }
-    /* On Wi-Fi: back once wired gPTP has been good for the hold-off. */
-    if (!wired_good()) {
+    /* On Wi-Fi: back once wired gPTP has held for the hold-off, at a
+     * moment it is good. */
+    if (!wired_holds) {
       good_since = 0;
       continue;
     }
     if (!good_since) {
+      if (!good_now)
+        continue;
       good_since = now;
       ESP_LOGI(TAG, "FAILOVER,wired gPTP good again; back in %d s",
                CONFIG_EXAMPLE_WIFI_FAILOVER_HOLD_OFF_S);
     }
-    if (now - good_since < HOLD_OFF_US)
+    if (now - good_since < HOLD_OFF_US || !good_now)
       continue;
     on_wifi = false;
     link_down_since = 0;

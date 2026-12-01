@@ -126,6 +126,13 @@ static void init_ethernet_and_netif(void) {
   esp_eth_phy_t *phy = esp_eth_phy_new_ip101(&phy_config);
 
   esp_eth_config_t config = ETH_DEFAULT_CONFIG(mac, phy);
+#if CONFIG_EXAMPLE_WIFI_FAILOVER
+  /* Failover acts on the link state, which the driver reads from the PHY
+   * this often. At IDF's 2 s a lost link went unnoticed for up to 2 s,
+   * and the switch withdrew the stream from its listeners before the
+   * declaration over Wi-Fi reached it. */
+  config.check_link_period_ms = 100;
+#endif
   ESP_ERROR_CHECK(esp_eth_driver_install(&config, &s_eth_handle));
   ESP_ERROR_CHECK(esp_netif_init());
   ESP_ERROR_CHECK(esp_vfs_l2tap_intf_register(NULL));
