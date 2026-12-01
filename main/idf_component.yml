@@ -6,7 +6,7 @@ dependencies:
       - if: "target in [esp32p4]"
   scrambletools/esp_ptp: "*"
   scrambletools/esp_hosted_avb: ">=0.11.1"
-  scrambletools/esp_avb: ">=2.50.0"
+  scrambletools/esp_avb: ">=2.50.1"
   # Only a board with a Wi-Fi coprocessor (EXAMPLE_WIFI_COPROCESSOR) uses
   # ESP-Hosted, at the coprocessor firmware's version.
   espressif/esp_hosted:
