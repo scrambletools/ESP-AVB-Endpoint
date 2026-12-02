@@ -446,7 +446,12 @@ menu "AVB Example Configuration"
             Each captured frame goes straight into the chosen hardware
             encoder. The encoder's device must be on in esp_video
             (ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE or
-            ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE).
+            ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE). With the video
+            stream this is the codec the camera starts in: every encoder
+            on in esp_video and every OV5647 MIPI mode built in
+            (CAMERA_OV5647_MIPI_*) is offered, a controller picking the
+            codec by stream format and the size with the Video size
+            control. The sensor's default mode is the one it starts in.
 
         config EXAMPLE_CAMERA_ENCODE_NONE
             bool "None (capture only)"
@@ -458,13 +463,13 @@ menu "AVB Example Configuration"
 
     config EXAMPLE_CAMERA_H264_BITRATE
         int "H.264 bitrate (bit/s)"
-        depends on EXAMPLE_CAMERA_ENCODE_H264
+        depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 250000 25000000
         default 8000000
 
     config EXAMPLE_CAMERA_H264_GOP
         int "H.264 IDR period (frames)"
-        depends on EXAMPLE_CAMERA_ENCODE_H264
+        depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 1 120
         default 30
         help
@@ -474,7 +479,7 @@ menu "AVB Example Configuration"
 
     config EXAMPLE_CAMERA_H264_MIN_QP
         int "H.264 minimum QP"
-        depends on EXAMPLE_CAMERA_ENCODE_H264
+        depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 0 51
         default 20
         help
@@ -485,13 +490,13 @@ menu "AVB Example Configuration"
 
     config EXAMPLE_CAMERA_H264_MAX_QP
         int "H.264 maximum QP"
-        depends on EXAMPLE_CAMERA_ENCODE_H264
+        depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 0 51
         default 44
 
     config EXAMPLE_CAMERA_MJPEG_QUALITY
         int "JPEG quality (1-100)"
-        depends on EXAMPLE_CAMERA_ENCODE_MJPEG
+        depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 1 100
         default 30
         help

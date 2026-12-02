@@ -13,6 +13,12 @@
  * seconds a CAMERA line logs the frame rate, frame sizes, bitrate and
  * encode time; for H.264 it also names the NAL units of the first frames,
  * to show SPS and PPS ahead of each IDR.
+ *
+ * With the video stream, the camera offers every OV5647 mode built in and
+ * both encoders: esp_avb lists MJPEG at each size and H.264, and a
+ * controller picks the codec with SET_STREAM_FORMAT and the size with the
+ * Video size CONTROL. The camera task then takes the pipeline down and
+ * builds it again in the new sensor mode and codec.
  */
 #include "camera.h"
 
@@ -28,6 +34,7 @@
 #include "esp_timer.h"
 #include "esp_video_device.h"
 #include "esp_video_init.h"
+#include "esp_video_ioctl.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "linux/videodev2.h"
@@ -37,59 +44,134 @@
 #define CAMERA_REPORT_S 5
 #define CAMERA_LEVEL_SAMPLES 256
 #define CAMERA_NAL_REPORT_FRAMES 3
+#define CAMERA_SENSOR_MODES_MAX 16
+#define CAMERA_RETRY_MS 1000
 
+#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264 || CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
+#define CAMERA_ENCODE 1
+#endif
+
+/* The codecs, numbered as esp_avb numbers them. */
+typedef enum {
+  CAMERA_MJPEG = 0,
+  CAMERA_H264 = 1,
+  CAMERA_RAW = 2, /* capture only */
+} camera_codec_t;
+
+#define CAMERA_CODEC_BIT(codec) (1u << (codec))
+#if CAMERA_ENCODE && CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE
+#define CAMERA_HAS_H264 1
+#else
+#define CAMERA_HAS_H264 0
+#endif
+#if CAMERA_ENCODE && CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE
+#define CAMERA_HAS_MJPEG 1
+#else
+#define CAMERA_HAS_MJPEG 0
+#endif
+#define CAMERA_CODECS                                                          \
+  ((CAMERA_HAS_H264 ? CAMERA_CODEC_BIT(CAMERA_H264) : 0) |                     \
+   (CAMERA_HAS_MJPEG ? CAMERA_CODEC_BIT(CAMERA_MJPEG) : 0))
+
+/* The codec it starts in. */
 #if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-#define ENCODER_DEVICE ESP_VIDEO_H264_DEVICE_NAME
-#define ENCODER_FORMAT V4L2_PIX_FMT_H264
-#define ENCODER_NAME "H.264"
+#define CAMERA_START_CODEC CAMERA_H264
+#if !CAMERA_HAS_H264
+#error "H.264 needs ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE"
+#endif
 #elif CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
-#define ENCODER_DEVICE ESP_VIDEO_JPEG_DEVICE_NAME
-#define ENCODER_FORMAT V4L2_PIX_FMT_JPEG
-#define ENCODER_NAME "MJPEG"
+#define CAMERA_START_CODEC CAMERA_MJPEG
+#if !CAMERA_HAS_MJPEG
+#error "MJPEG needs ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE"
+#endif
+#else
+#define CAMERA_START_CODEC CAMERA_RAW
 #endif
 
 #if CAMERA_VIDEO_STREAM
 #include "esp_avb.h"
+_Static_assert((int)CAMERA_MJPEG == (int)ESP_AVB_VIDEO_CODEC_MJPEG &&
+                   (int)CAMERA_H264 == (int)ESP_AVB_VIDEO_CODEC_H264,
+               "camera and esp_avb number the codecs alike");
+#endif
 
-/* esp_avb needs the frame size and rate before the camera starts: the
- * sensor mode's. The encode allowance (capture to push) sets the
- * presentation time with one frame interval to send and the max transit
- * time (2 ms in Class A). */
+/* A sensor mode: its size, its frame interval as the camera runs it, and
+ * the longest time from capture to the encoded frame's push for each
+ * codec, which sets the presentation time (one frame interval to send and
+ * the max transit time come on top). The RAW8 modes the driver calls 50
+ * fps run slower through the ISP: 800x640 and 800x800 at 38.5 fps,
+ * 800x1280 at 17.3 fps (measured 12-02). Encode times measured then,
+ * mean / most: MJPEG 4.6/5.3 ms, 5.8/7.2, 11.9/15.7, 20.4/23 and
+ * 9.1/10.8; H.264 8.2/8.8, 10.4/11.0, 21.2/22.7, 36.9/38.4 and
+ * 16.3/16.9. */
+typedef struct {
+  uint16_t width;
+  uint16_t height;
+  uint32_t frame_interval_us;
+  uint32_t latency_us[2]; /* MJPEG, H.264 */
+} camera_mode_t;
+
+static const camera_mode_t s_modes[] = {
+#if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS
+    {800, 640, 26000, {10000, 20000}},
+#endif
+#if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X800_50FPS
+    {800, 800, 26000, {11000, 22000}},
+#endif
+#if CONFIG_CAMERA_OV5647_MIPI_RAW10_1280X960_BINNING_45FPS
+    /* MJPEG about 13 ms an encode by pixel count: capture + 40 ms.
+     * H.264 21 ms an encode, with room to send a ~300 KB spike: capture
+     * + 59 ms. */
+    {1280, 960, 22222, {16000, 35000}},
+#endif
+#if CONFIG_CAMERA_OV5647_MIPI_RAW10_1920X1080_30FPS
+    /* MJPEG 21-23 ms an encode while streaming, 26 ms at most: capture +
+     * 60 ms. H.264 35.5 ms an encode (about 27 fps): capture + 75 ms. */
+    {1920, 1080, 33333, {24667, 40000}},
+#endif
+#if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X1280_50FPS
+    {800, 1280, 57800, {15000, 30000}},
+#endif
+};
+#define CAMERA_MODE_COUNT (sizeof(s_modes) / sizeof(s_modes[0]))
+_Static_assert(CAMERA_MODE_COUNT > 0, "no OV5647 MIPI mode built in");
+
+/* The mode it starts in: the sensor's default. */
 #if CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW10_1920X1080_30FPS
-#define CAMERA_VIDEO_WIDTH 1920
-#define CAMERA_VIDEO_HEIGHT 1080
-#define CAMERA_VIDEO_FPS 30
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-/* 35.5 ms an encode (about 27 fps): capture + 75 ms. */
-#define CAMERA_VIDEO_LATENCY_US 40000
-#else
-/* 21-23 ms an encode while streaming, 26 ms at most: capture + 60 ms. */
-#define CAMERA_VIDEO_LATENCY_US 24667
-#endif
+#define CAMERA_START_HEIGHT 1080
 #elif CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW10_1280X960_BINNING_45FPS
-#define CAMERA_VIDEO_WIDTH 1280
-#define CAMERA_VIDEO_HEIGHT 960
-#define CAMERA_VIDEO_FPS 45
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-/* 21 ms an encode, with room to send a ~300 KB spike: capture + 59 ms. */
-#define CAMERA_VIDEO_LATENCY_US 35000
+#define CAMERA_START_HEIGHT 960
+#elif CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS
+#define CAMERA_START_HEIGHT 640
+#elif CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X800_50FPS
+#define CAMERA_START_HEIGHT 800
+#elif CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X1280_50FPS
+#define CAMERA_START_HEIGHT 1280
 #else
-/* About 13 ms an encode by pixel count: capture + 40 ms. */
-#define CAMERA_VIDEO_LATENCY_US 16000
+#error "The camera needs an OV5647 MIPI default mode"
 #endif
-#else
-#error "The video stream needs this camera mode's size and rate"
-#endif
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-#define CAMERA_VIDEO_CODEC ESP_AVB_VIDEO_CODEC_H264
-#else
-#define CAMERA_VIDEO_CODEC ESP_AVB_VIDEO_CODEC_MJPEG
-/* MJPEG frames are sized to the stream's reservation (rate control). */
-#define CAMERA_RATE_CONTROL 1
-#endif
-#endif
+
+static uint8_t camera_start_mode(void) {
+  for (uint8_t i = 0; i < CAMERA_MODE_COUNT; i++)
+    if (s_modes[i].height == CAMERA_START_HEIGHT)
+      return i;
+  return 0;
+}
 
 static const char *TAG = "camera";
+
+static const char *codec_name(camera_codec_t codec) {
+  return codec == CAMERA_H264 ? "H.264" : codec == CAMERA_MJPEG ? "MJPEG" : "raw";
+}
+
+/* What the pipeline should run: (codec << 8) | mode. Written by
+ * camera_set_mode (the AVB task) and at start, read by the camera task,
+ * which rebuilds the pipeline when it changes. */
+static _Atomic uint32_t s_want;
+
+static uint32_t camera_want(camera_codec_t codec, uint8_t mode) {
+  return ((uint32_t)codec << 8) | mode;
+}
 
 static void fourcc(uint32_t format, char out[5]) {
   for (int i = 0; i < 4; i++)
@@ -117,6 +199,7 @@ typedef struct {
 } camera_window_t;
 
 static camera_window_t s_window;
+/* Frames encoded since the pipeline was last built. */
 static uint32_t s_encoded_total;
 
 #if CAMERA_VIDEO_STREAM
@@ -131,11 +214,10 @@ typedef struct {
 
 static camera_video_window_t s_video_window;
 
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
 /* esp_avb asks for a key frame after it drops one: the decoder's
  * references are broken until the next IDR. The encoder has no force-IDR
- * control, so its I-frame period drops to 1 until an IDR comes out. */
-#define CAMERA_FORCE_IDR 1
+ * control, so its I-frame period drops to 1 until an IDR comes out
+ * (H.264 only). */
 static atomic_bool s_want_idr;
 static bool s_forcing_idr; /* camera task */
 
@@ -143,27 +225,47 @@ static void camera_want_keyframe(void *context) {
   (void)context;
   atomic_store(&s_want_idr, true);
 }
-#endif
+
+/* esp_avb's switch, from the AVB task with the stream stopped: the camera
+ * task rebuilds the pipeline on its next frame. */
+static esp_err_t camera_set_mode(esp_avb_video_codec_t codec, uint8_t mode,
+                                 void *context) {
+  (void)context;
+  if (mode >= CAMERA_MODE_COUNT || !(CAMERA_CODECS & CAMERA_CODEC_BIT(codec)))
+    return ESP_ERR_INVALID_ARG;
+  atomic_store(&s_want, camera_want((camera_codec_t)codec, mode));
+  ESP_LOGI(TAG, "CAMERA,switching to %s %ux%u", codec_name((camera_codec_t)codec),
+           s_modes[mode].width, s_modes[mode].height);
+  return ESP_OK;
+}
 
 esp_err_t camera_video_register(void) {
-  static const esp_avb_video_source_t source = {
-      .codecs = ESP_AVB_VIDEO_CODEC_BIT(CAMERA_VIDEO_CODEC),
-      .codec = CAMERA_VIDEO_CODEC,
-      .width = CAMERA_VIDEO_WIDTH,
-      .height = CAMERA_VIDEO_HEIGHT,
+  esp_avb_video_mode_t modes[CAMERA_MODE_COUNT];
+  for (size_t i = 0; i < CAMERA_MODE_COUNT; i++) {
+    modes[i] = (esp_avb_video_mode_t){
+        .width = s_modes[i].width,
+        .height = s_modes[i].height,
+        .frame_interval_us = s_modes[i].frame_interval_us,
+        .latency_us = {s_modes[i].latency_us[0], s_modes[i].latency_us[1]},
+    };
+  }
+  uint8_t start = camera_start_mode();
+  atomic_store(&s_want, camera_want(CAMERA_START_CODEC, start));
+  const esp_avb_video_source_t source = {
+      .codecs = CAMERA_CODECS,
+      .codec = (esp_avb_video_codec_t)CAMERA_START_CODEC,
       .mjpeg_type = 1, /* MJPEG: the encoder is set to 4:2:0 */
-      .frame_interval_us = 1000000 / CAMERA_VIDEO_FPS,
-      .latency_us = CAMERA_VIDEO_LATENCY_US,
-#if CAMERA_FORCE_IDR
       .want_keyframe = camera_want_keyframe,
-#endif
+      .modes = modes,
+      .mode_count = CAMERA_MODE_COUNT,
+      .mode = start,
+      .set_mode = camera_set_mode,
   };
   return esp_avb_video_register(&source);
 }
 #endif
 
-#ifdef ENCODER_DEVICE
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
+#if CAMERA_ENCODE
 /* H.264 Annex B: true for an IDR access unit; names its NAL units into
  * names (types 7 SPS, 8 PPS, 5 IDR, 1 slice, 6 SEI) for the first
  * frames. */
@@ -184,9 +286,7 @@ static bool h264_scan(const uint8_t *data, uint32_t length, char *names,
   }
   return idr;
 }
-#endif
 
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
 /* RFC 2435 carries a JPEG's scan with its quantization tables but assumes
  * the standard Huffman tables (ITU T.81 Annex K) and gives the type from
  * the sampling, so log what the encoder writes: the markers in order, each
@@ -242,28 +342,26 @@ static void jpeg_probe(const uint8_t *data, uint32_t length) {
   }
   ESP_LOGI(TAG, "CAMERA,JPEG markers %s, header %" PRIu32 " of %" PRIu32 " bytes", line, i, length);
 }
-#endif
 
 /* The encoded frame: counted for the stats and, with the video stream,
  * handed to esp_avb, which copies it before the encoder's buffer is
  * queued again. capture_us is when the camera frame was dequeued. True
  * for a key frame. */
-static bool camera_encoded(const uint8_t *data, uint32_t length,
+static bool camera_encoded(camera_codec_t codec, const uint8_t *data, uint32_t length,
                            int64_t capture_us, int64_t encode_us) {
   bool key = true;
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
-  if (s_encoded_total == 1)
+  if (codec == CAMERA_MJPEG && s_encoded_total == 1)
     jpeg_probe(data, length);
-#endif
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-  char names[48];
-  key = h264_scan(data, length, names, sizeof(names));
-  if (s_encoded_total < CAMERA_NAL_REPORT_FRAMES || (key && s_window.key_frames == 0))
-    ESP_LOGI(TAG, "CAMERA,frame %" PRIu32 ",%" PRIu32 " bytes,NAL %s%s",
-             s_encoded_total, length, names, key ? " (IDR)" : "");
-#endif
+  if (codec == CAMERA_H264) {
+    char names[48];
+    key = h264_scan(data, length, names, sizeof(names));
+    if (s_encoded_total < CAMERA_NAL_REPORT_FRAMES || (key && s_window.key_frames == 0))
+      ESP_LOGI(TAG, "CAMERA,frame %" PRIu32 ",%" PRIu32 " bytes,NAL %s%s",
+               s_encoded_total, length, names, key ? " (IDR)" : "");
+  }
 #if CAMERA_VIDEO_STREAM
-  esp_err_t pushed = esp_avb_video_push(CAMERA_VIDEO_CODEC, data, length, capture_us,
+  esp_err_t pushed = esp_avb_video_push((esp_avb_video_codec_t)codec, data, length,
+                                        capture_us,
                                         key ? ESP_AVB_VIDEO_FLAG_KEY_FRAME : 0);
   if (pushed == ESP_OK)
     s_video_window.queued++;
@@ -289,6 +387,7 @@ static bool camera_encoded(const uint8_t *data, uint32_t length,
 
 typedef struct {
   int fd;
+  camera_codec_t codec;
   uint8_t *capture_buffer;
   uint32_t capture_length;
 } camera_encoder_t;
@@ -300,7 +399,7 @@ static bool encoder_set(int fd, uint32_t id, int32_t value) {
   return ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls) == 0;
 }
 
-#if CAMERA_RATE_CONTROL
+#if CAMERA_VIDEO_STREAM
 /* JPEG rate control: keeps frames inside what the video stream's
  * reservation carries in one frame period (esp_avb_video_frame_budget),
  * so a busy scene comes out softer instead of dropped. A frame at
@@ -326,10 +425,14 @@ typedef struct {
   uint32_t peak_percent;
 } camera_rate_t;
 
-static camera_rate_t s_rate = {
-    .quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY,
-    .lowest_quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY,
-};
+static camera_rate_t s_rate;
+
+/* Each MJPEG pipeline starts from the configured quality. */
+static void camera_rate_reset(void) {
+  memset(&s_rate, 0, sizeof(s_rate));
+  s_rate.quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY;
+  s_rate.lowest_quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY;
+}
 
 static void camera_rate_control(int fd, uint32_t length) {
   size_t budget = esp_avb_video_frame_budget();
@@ -374,26 +477,30 @@ static void camera_rate_control(int fd, uint32_t length) {
 }
 #endif
 
-static bool encoder_open(camera_encoder_t *encoder, uint32_t width,
+static bool encoder_open(camera_encoder_t *encoder, camera_codec_t codec, uint32_t width,
                          uint32_t height) {
-  encoder->fd = open(ENCODER_DEVICE, O_RDONLY);
+  bool h264 = codec == CAMERA_H264;
+  const char *device = h264 ? ESP_VIDEO_H264_DEVICE_NAME : ESP_VIDEO_JPEG_DEVICE_NAME;
+  encoder->codec = codec;
+  encoder->capture_buffer = NULL;
+  encoder->fd = open(device, O_RDONLY);
   if (encoder->fd < 0) {
-    ESP_LOGE(TAG, "CAMERA,open %s failed", ENCODER_DEVICE);
+    ESP_LOGE(TAG, "CAMERA,open %s failed", device);
     return false;
   }
   int fd = encoder->fd;
-#if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
-  /* The maximum first: the driver keeps min <= max. */
-  if (!encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_CAMERA_H264_GOP) ||
-      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_BITRATE, CONFIG_EXAMPLE_CAMERA_H264_BITRATE) ||
-      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, CONFIG_EXAMPLE_CAMERA_H264_MAX_QP) ||
-      !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, CONFIG_EXAMPLE_CAMERA_H264_MIN_QP))
-    ESP_LOGW(TAG, "CAMERA,H.264 IDR period, bitrate or QP range not set");
-#else
-  if (!encoder_set(fd, V4L2_CID_JPEG_COMPRESSION_QUALITY, CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY) ||
-      !encoder_set(fd, V4L2_CID_JPEG_CHROMA_SUBSAMPLING, V4L2_JPEG_CHROMA_SUBSAMPLING_420))
-    ESP_LOGW(TAG, "CAMERA,JPEG quality or subsampling not set");
-#endif
+  if (h264) {
+    /* The maximum first: the driver keeps min <= max. */
+    if (!encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_CAMERA_H264_GOP) ||
+        !encoder_set(fd, V4L2_CID_MPEG_VIDEO_BITRATE, CONFIG_EXAMPLE_CAMERA_H264_BITRATE) ||
+        !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, CONFIG_EXAMPLE_CAMERA_H264_MAX_QP) ||
+        !encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, CONFIG_EXAMPLE_CAMERA_H264_MIN_QP))
+      ESP_LOGW(TAG, "CAMERA,H.264 IDR period, bitrate or QP range not set");
+  } else {
+    if (!encoder_set(fd, V4L2_CID_JPEG_COMPRESSION_QUALITY, CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY) ||
+        !encoder_set(fd, V4L2_CID_JPEG_CHROMA_SUBSAMPLING, V4L2_JPEG_CHROMA_SUBSAMPLING_420))
+      ESP_LOGW(TAG, "CAMERA,JPEG quality or subsampling not set");
+  }
   struct v4l2_format input = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
                               .fmt.pix = {.width = width,
                                           .height = height,
@@ -401,14 +508,15 @@ static bool encoder_open(camera_encoder_t *encoder, uint32_t width,
   struct v4l2_format output = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                .fmt.pix = {.width = width,
                                            .height = height,
-                                           .pixelformat = ENCODER_FORMAT}};
+                                           .pixelformat = h264 ? V4L2_PIX_FMT_H264
+                                                               : V4L2_PIX_FMT_JPEG}};
   struct v4l2_requestbuffers in_request = {
       .count = 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
   struct v4l2_requestbuffers out_request = {
       .count = 1, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
   if (ioctl(fd, VIDIOC_S_FMT, &input) != 0 || ioctl(fd, VIDIOC_REQBUFS, &in_request) != 0 ||
       ioctl(fd, VIDIOC_S_FMT, &output) != 0 || ioctl(fd, VIDIOC_REQBUFS, &out_request) != 0) {
-    ESP_LOGE(TAG, "CAMERA,%s encoder formats or buffers refused", ENCODER_NAME);
+    ESP_LOGE(TAG, "CAMERA,%s encoder formats or buffers refused", codec_name(codec));
     return false;
   }
   struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -422,20 +530,43 @@ static bool encoder_open(camera_encoder_t *encoder, uint32_t width,
   if (!encoder->capture_buffer || ioctl(fd, VIDIOC_QBUF, &buffer) != 0 ||
       ioctl(fd, VIDIOC_STREAMON, &type_cap) != 0 ||
       ioctl(fd, VIDIOC_STREAMON, &type_out) != 0) {
-    ESP_LOGE(TAG, "CAMERA,%s encoder not started", ENCODER_NAME);
+    ESP_LOGE(TAG, "CAMERA,%s encoder not started", codec_name(codec));
     return false;
   }
   ESP_LOGI(TAG, "CAMERA,%s encoder on, %" PRIu32 "x%" PRIu32 ", output buffer %" PRIu32 " bytes",
-           ENCODER_NAME, width, height, encoder->capture_length);
+           codec_name(codec), width, height, encoder->capture_length);
   return true;
+}
+
+/* Stops the encoder and frees its buffers, for a pipeline rebuilt in
+ * another codec or size. */
+static void encoder_close(camera_encoder_t *encoder) {
+  if (encoder->fd < 0)
+    return;
+  int fd = encoder->fd;
+  int type_out = V4L2_BUF_TYPE_VIDEO_OUTPUT, type_cap = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  ioctl(fd, VIDIOC_STREAMOFF, &type_out);
+  ioctl(fd, VIDIOC_STREAMOFF, &type_cap);
+  if (encoder->capture_buffer)
+    munmap(encoder->capture_buffer, encoder->capture_length);
+  struct v4l2_requestbuffers none_out = {
+      .count = 0, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
+  struct v4l2_requestbuffers none_cap = {
+      .count = 0, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+  ioctl(fd, VIDIOC_REQBUFS, &none_out);
+  ioctl(fd, VIDIOC_REQBUFS, &none_cap);
+  close(fd);
+  encoder->fd = -1;
+  encoder->capture_buffer = NULL;
 }
 
 /* One raw frame through the encoder; false on a failure. */
 static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t length,
                         int64_t capture_us) {
   int fd = encoder->fd;
-#if CAMERA_FORCE_IDR
-  if (!s_forcing_idr && atomic_exchange(&s_want_idr, false)) {
+  bool h264 = encoder->codec == CAMERA_H264;
+#if CAMERA_VIDEO_STREAM
+  if (h264 && !s_forcing_idr && atomic_exchange(&s_want_idr, false)) {
     if (encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1))
       s_forcing_idr = true;
     else
@@ -455,44 +586,104 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
   struct v4l2_buffer done = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR};
   ok = ioctl(fd, VIDIOC_DQBUF, &done) == 0 && ok;
   if (ok && (out.flags & V4L2_BUF_FLAG_DONE) && out.bytesused) {
-    bool key = camera_encoded(encoder->capture_buffer, out.bytesused,
+    bool key = camera_encoded(encoder->codec, encoder->capture_buffer, out.bytesused,
                               capture_us, esp_timer_get_time() - start);
-#if CAMERA_FORCE_IDR
+#if CAMERA_VIDEO_STREAM
     /* The IDR is out: back to the configured period. */
-    if (s_forcing_idr && key) {
+    if (h264 && s_forcing_idr && key) {
       encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_CAMERA_H264_GOP);
       s_forcing_idr = false;
       s_video_window.forced_idrs++;
     }
+    if (!h264)
+      camera_rate_control(fd, out.bytesused);
 #else
     (void)key;
-#endif
-#if CAMERA_RATE_CONTROL
-    camera_rate_control(fd, out.bytesused);
+    (void)h264;
 #endif
   }
   out.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   out.memory = V4L2_MEMORY_MMAP;
   return ioctl(fd, VIDIOC_QBUF, &out) == 0 && ok;
 }
-#endif /* ENCODER_DEVICE */
+#endif /* CAMERA_ENCODE */
 
-static void camera_task(void *arg) {
-  (void)arg;
-  int fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
-  if (fd < 0) {
-    ESP_LOGE(TAG, "CAMERA,open %s failed", ESP_VIDEO_MIPI_CSI_DEVICE_NAME);
-    vTaskDelete(NULL);
+/* The capture side and encoder for one codec and sensor mode. */
+typedef struct {
+  camera_codec_t codec;
+  uint8_t mode;
+  uint32_t width, height;
+  uint8_t *buffers[CAMERA_BUFFERS];
+  uint32_t lengths[CAMERA_BUFFERS];
+  bool buffers_requested;
+  bool streaming;
+#if CAMERA_ENCODE
+  camera_encoder_t encoder;
+#endif
+} camera_pipeline_t;
+
+/* Puts the sensor in a mode by its size, unless it is in it already. The
+ * capture buffers must be freed first. */
+static bool sensor_set_mode(int fd, const camera_mode_t *mode) {
+  esp_cam_sensor_format_t current = {0};
+  if (ioctl(fd, VIDIOC_G_SENSOR_FMT, &current) == 0 && current.width == mode->width &&
+      current.height == mode->height)
+    return true;
+  for (uint32_t i = 0; i < CAMERA_SENSOR_MODES_MAX; i++) {
+    struct v4l2_sensor_format_enum entry = {.index = i};
+    if (ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &entry) != 0)
+      break;
+    if (entry.format.width != mode->width || entry.format.height != mode->height)
+      continue;
+    if (ioctl(fd, VIDIOC_S_SENSOR_FMT, &entry.format) != 0) {
+      ESP_LOGE(TAG, "CAMERA,sensor refused mode %s",
+               entry.format.name ? entry.format.name : "?");
+      return false;
+    }
+    ESP_LOGI(TAG, "CAMERA,sensor mode %s", entry.format.name ? entry.format.name : "?");
+    return true;
   }
-  struct v4l2_capability capability = {0};
-  if (ioctl(fd, VIDIOC_QUERYCAP, &capability) == 0)
-    ESP_LOGI(TAG, "CAMERA,device %s, driver %s", (const char *)capability.card,
-             (const char *)capability.driver);
+  ESP_LOGE(TAG, "CAMERA,sensor has no %ux%u mode", mode->width, mode->height);
+  return false;
+}
+
+static void pipeline_close(int fd, camera_pipeline_t *pipe) {
+#if CAMERA_ENCODE
+  encoder_close(&pipe->encoder);
+#endif
+  int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (pipe->streaming)
+    ioctl(fd, VIDIOC_STREAMOFF, &type);
+  pipe->streaming = false;
+  for (int i = 0; i < CAMERA_BUFFERS; i++) {
+    if (pipe->buffers[i])
+      munmap(pipe->buffers[i], pipe->lengths[i]);
+    pipe->buffers[i] = NULL;
+  }
+  if (pipe->buffers_requested) {
+    struct v4l2_requestbuffers none = {
+        .count = 0, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
+    ioctl(fd, VIDIOC_REQBUFS, &none);
+  }
+  pipe->buffers_requested = false;
+}
+
+/* Builds the pipeline for want ((codec << 8) | mode); false, with the
+ * pipeline closed again, on a failure. */
+static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->codec = (camera_codec_t)(want >> 8);
+  pipe->mode = (uint8_t)(want & 0xff);
+#if CAMERA_ENCODE
+  pipe->encoder.fd = -1;
+#endif
+  if (pipe->mode >= CAMERA_MODE_COUNT || !sensor_set_mode(fd, &s_modes[pipe->mode]))
+    return false;
 
   struct v4l2_format format = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
   if (ioctl(fd, VIDIOC_G_FMT, &format) != 0) {
     ESP_LOGE(TAG, "CAMERA,no format");
-    goto fail;
+    return false;
   }
   /* The ISP turns the sensor's RAW into YUV 4:2:0, both encoders' input;
    * keep the sensor's size. */
@@ -501,10 +692,11 @@ static void camera_task(void *arg) {
     ESP_LOGW(TAG, "CAMERA,YUV 4:2:0 refused; keeping the default format");
     ioctl(fd, VIDIOC_G_FMT, &format);
   }
+  pipe->width = format.fmt.pix.width;
+  pipe->height = format.fmt.pix.height;
   char name[5];
   fourcc(format.fmt.pix.pixelformat, name);
-  ESP_LOGI(TAG, "CAMERA,format %" PRIu32 "x%" PRIu32 " %s", format.fmt.pix.width,
-           format.fmt.pix.height, name);
+  ESP_LOGI(TAG, "CAMERA,format %" PRIu32 "x%" PRIu32 " %s", pipe->width, pipe->height, name);
 
   struct v4l2_requestbuffers request = {.count = CAMERA_BUFFERS,
                                         .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -513,8 +705,7 @@ static void camera_task(void *arg) {
     ESP_LOGE(TAG, "CAMERA,no buffers");
     goto fail;
   }
-  uint8_t *buffers[CAMERA_BUFFERS] = {0};
-  uint32_t lengths[CAMERA_BUFFERS] = {0};
+  pipe->buffers_requested = true;
   for (int i = 0; i < CAMERA_BUFFERS; i++) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP,
@@ -523,17 +714,17 @@ static void camera_task(void *arg) {
       ESP_LOGE(TAG, "CAMERA,buffer %d not found", i);
       goto fail;
     }
-    lengths[i] = buffer.length;
-    buffers[i] = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED,
-                      fd, buffer.m.offset);
-    if (!buffers[i] || ioctl(fd, VIDIOC_QBUF, &buffer) != 0) {
+    pipe->lengths[i] = buffer.length;
+    pipe->buffers[i] = mmap(NULL, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                            fd, buffer.m.offset);
+    if (!pipe->buffers[i] || ioctl(fd, VIDIOC_QBUF, &buffer) != 0) {
       ESP_LOGE(TAG, "CAMERA,buffer %d not mapped or queued", i);
       goto fail;
     }
   }
-#ifdef ENCODER_DEVICE
-  camera_encoder_t encoder = {.fd = -1};
-  if (!encoder_open(&encoder, format.fmt.pix.width, format.fmt.pix.height))
+#if CAMERA_ENCODE
+  if (pipe->codec != CAMERA_RAW &&
+      !encoder_open(&pipe->encoder, pipe->codec, pipe->width, pipe->height))
     goto fail;
 #endif
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -541,13 +732,34 @@ static void camera_task(void *arg) {
     ESP_LOGE(TAG, "CAMERA,stream not started");
     goto fail;
   }
-  ESP_LOGI(TAG, "CAMERA,streaming into %d buffers", CAMERA_BUFFERS);
+  pipe->streaming = true;
+  /* A new pipeline starts its counts, rate control and key frame afresh. */
+  s_encoded_total = 0;
+  memset(&s_window, 0, sizeof(s_window));
+#if CAMERA_VIDEO_STREAM
+  camera_rate_reset();
+  s_forcing_idr = false;
+  atomic_store(&s_want_idr, false);
+#endif
+  uint32_t tenths = 10000000 / s_modes[pipe->mode].frame_interval_us;
+  ESP_LOGI(TAG, "CAMERA,streaming %s %" PRIu32 "x%" PRIu32 " at %" PRIu32 ".%" PRIu32
+           " fps into %d buffers",
+           codec_name(pipe->codec), pipe->width, pipe->height, tenths / 10, tenths % 10,
+           CAMERA_BUFFERS);
+  return true;
 
+fail:
+  pipeline_close(fd, pipe);
+  return false;
+}
+
+/* Runs the pipeline until a different one is wanted. */
+static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
   uint32_t captured = 0, window_captured = 0, errors = 0;
   uint64_t window_raw_bytes = 0;
   unsigned level = 0;
   int64_t window_start = esp_timer_get_time();
-  for (;;) {
+  while (atomic_load(&s_want) == want) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP};
     if (ioctl(fd, VIDIOC_DQBUF, &buffer) != 0) {
@@ -561,68 +773,96 @@ static void camera_task(void *arg) {
       window_captured++;
       window_raw_bytes += buffer.bytesused;
       if (window_captured == 1)
-        level = level_of(buffers[buffer.index], buffer.bytesused);
-#ifdef ENCODER_DEVICE
-      if (!encoder_run(&encoder, buffers[buffer.index], lengths[buffer.index], capture_us))
+        level = level_of(pipe->buffers[buffer.index], buffer.bytesused);
+#if CAMERA_ENCODE
+      if (pipe->codec != CAMERA_RAW &&
+          !encoder_run(&pipe->encoder, pipe->buffers[buffer.index], pipe->lengths[buffer.index],
+                       capture_us))
         errors++;
+#else
+      (void)capture_us;
 #endif
     }
     if (ioctl(fd, VIDIOC_QBUF, &buffer) != 0)
       errors++;
     int64_t now = esp_timer_get_time();
     int64_t span = now - window_start;
-    if (span >= CAMERA_REPORT_S * 1000000LL) {
-      uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
-#ifdef ENCODER_DEVICE
+    if (span < CAMERA_REPORT_S * 1000000LL)
+      continue;
+    uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
+    if (pipe->codec != CAMERA_RAW) {
       uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
       uint32_t encoded = s_window.frames ? s_window.frames : 1;
       ESP_LOGI(TAG,
-               "CAMERA,%s,captured %" PRIu32 ",%" PRIu32 ".%" PRIu32 " fps,level %u,encoded %" PRIu32
-               ",%" PRIu32 " kbit/s,mean %" PRIu32 " bytes,peak %" PRIu32 " bytes,key frames %" PRIu32
-               ",encode mean %" PRId64 " us max %" PRId64 " us,errors %" PRIu32,
-               ENCODER_NAME, captured, tenths / 10, tenths % 10, level, s_window.frames, kbps,
-               (uint32_t)(s_window.bytes / encoded), s_window.max_bytes, s_window.key_frames,
-               s_window.encode_us / encoded, s_window.max_encode_us, errors);
+               "CAMERA,%s %" PRIu32 "x%" PRIu32 ",captured %" PRIu32 ",%" PRIu32 ".%" PRIu32
+               " fps,level %u,encoded %" PRIu32 ",%" PRIu32 " kbit/s,mean %" PRIu32
+               " bytes,peak %" PRIu32 " bytes,key frames %" PRIu32 ",encode mean %" PRId64
+               " us max %" PRId64 " us,errors %" PRIu32,
+               codec_name(pipe->codec), pipe->width, pipe->height, captured, tenths / 10,
+               tenths % 10, level, s_window.frames, kbps, (uint32_t)(s_window.bytes / encoded),
+               s_window.max_bytes, s_window.key_frames, s_window.encode_us / encoded,
+               s_window.max_encode_us, errors);
       memset(&s_window, 0, sizeof(s_window));
-#if CAMERA_RATE_CONTROL
-      ESP_LOGI(TAG,
-               "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
-               ",quality %d (lowest %d, down %" PRIu32 ", up %" PRIu32 "),peak %" PRIu32
-               "%% of budget %u bytes",
-               s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
-               s_rate.quality, s_rate.lowest_quality, s_rate.steps_down, s_rate.steps_up,
-               s_rate.peak_percent, (unsigned)esp_avb_video_frame_budget());
-      s_rate.lowest_quality = s_rate.quality;
-      s_rate.steps_down = 0;
-      s_rate.steps_up = 0;
-      s_rate.peak_percent = 0;
-#elif CAMERA_VIDEO_STREAM
-      ESP_LOGI(TAG,
-               "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
-               ",forced IDRs %" PRIu32,
-               s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
-               s_video_window.forced_idrs);
-#endif
 #if CAMERA_VIDEO_STREAM
+      if (pipe->codec == CAMERA_MJPEG) {
+        ESP_LOGI(TAG,
+                 "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
+                 ",quality %d (lowest %d, down %" PRIu32 ", up %" PRIu32 "),peak %" PRIu32
+                 "%% of budget %u bytes",
+                 s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
+                 s_rate.quality, s_rate.lowest_quality, s_rate.steps_down, s_rate.steps_up,
+                 s_rate.peak_percent, (unsigned)esp_avb_video_frame_budget());
+        s_rate.lowest_quality = s_rate.quality;
+        s_rate.steps_down = 0;
+        s_rate.steps_up = 0;
+        s_rate.peak_percent = 0;
+      } else {
+        ESP_LOGI(TAG,
+                 "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
+                 ",forced IDRs %" PRIu32,
+                 s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
+                 s_video_window.forced_idrs);
+      }
       memset(&s_video_window, 0, sizeof(s_video_window));
 #endif
-#else
+    } else {
       ESP_LOGI(TAG,
                "CAMERA,frames %" PRIu32 ",%" PRIu32 ".%" PRIu32 " fps,%" PRIu32
                " bytes a frame,level %u,errors %" PRIu32,
                captured, tenths / 10, tenths % 10,
                window_captured ? (uint32_t)(window_raw_bytes / window_captured) : 0, level,
                errors);
-#endif
-      window_captured = 0;
-      window_raw_bytes = 0;
-      window_start = now;
     }
+    window_captured = 0;
+    window_raw_bytes = 0;
+    window_start = now;
   }
+}
 
-fail:
-  close(fd);
-  vTaskDelete(NULL);
+static void camera_task(void *arg) {
+  (void)arg;
+  int fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
+  if (fd < 0) {
+    ESP_LOGE(TAG, "CAMERA,open %s failed", ESP_VIDEO_MIPI_CSI_DEVICE_NAME);
+    vTaskDelete(NULL);
+  }
+  struct v4l2_capability capability = {0};
+  if (ioctl(fd, VIDIOC_QUERYCAP, &capability) == 0)
+    ESP_LOGI(TAG, "CAMERA,device %s, driver %s", (const char *)capability.card,
+             (const char *)capability.driver);
+  for (;;) {
+    uint32_t want = atomic_load(&s_want);
+    const camera_mode_t *mode = &s_modes[(want & 0xff) % CAMERA_MODE_COUNT];
+    camera_pipeline_t pipe;
+    if (!pipeline_open(fd, want, &pipe)) {
+      ESP_LOGE(TAG, "CAMERA,%s %ux%u not started; trying again",
+               codec_name((camera_codec_t)(want >> 8)), mode->width, mode->height);
+      vTaskDelay(pdMS_TO_TICKS(CAMERA_RETRY_MS));
+      continue;
+    }
+    pipeline_run(fd, &pipe, want);
+    pipeline_close(fd, &pipe);
+  }
 }
 
 esp_err_t camera_start(void) {
@@ -650,6 +890,11 @@ esp_err_t camera_start(void) {
       .jpeg_enc = &jpeg,
 #endif
   };
+  /* Without the video stream nothing switches: start in the configured
+   * codec and the sensor's default mode. */
+#if !CAMERA_VIDEO_STREAM
+  atomic_store(&s_want, camera_want(CAMERA_START_CODEC, camera_start_mode()));
+#endif
   esp_err_t err = esp_video_init(&config);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "CAMERA,esp_video_init failed (SCCB port %d, SCL %d, SDA %d): %s",

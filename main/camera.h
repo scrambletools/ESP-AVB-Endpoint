@@ -16,8 +16,8 @@ esp_err_t camera_start(void);
 
 #if CONFIG_ESP_AVB_VIDEO &&                                                    \
     (CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG || CONFIG_EXAMPLE_CAMERA_ENCODE_H264)
-/* The encoded frames (MJPEG or H.264) go out as esp_avb's video stream
- * (Stream Output 2). */
+/* The encoded frames go out as esp_avb's video stream (Stream Output 2),
+ * MJPEG or H.264 at any of the sensor's modes as a controller picks. */
 #define CAMERA_VIDEO_STREAM 1
 /* Registers the camera as esp_avb's video source; before avb_start. */
 esp_err_t camera_video_register(void);
