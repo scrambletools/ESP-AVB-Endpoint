@@ -96,6 +96,13 @@
 
 static const char *TAG = "avb_endpoint";
 
+#ifdef CONFIG_EXAMPLE_AVB_CODEC_NONE
+static void use_no_codec(avb_config_s *avb_config) {
+  *(avb_codec_type_t *)&avb_config->codec_type = avb_codec_type_none;
+  avb_config->codec_pins.pa = -1;
+}
+#endif
+
 /* ETHERNET medium (PORT0) */
 #ifdef CONFIG_ESP_PTP_PORT0_MEDIUM_ETH_HWTS
 
@@ -217,6 +224,9 @@ static void start_ethernet_endpoint(void) {
 #endif
   avb_config.codec_pins.pa      = -1;
   avb_config.codec_pins.pa_reverted = false;
+#endif
+#ifdef CONFIG_EXAMPLE_AVB_CODEC_NONE
+  use_no_codec(&avb_config);
 #endif
 
   esp_eth_io_cmd_t cmd = ETH_CMD_S_PROMISCUOUS;
@@ -492,6 +502,9 @@ static void start_wifi_endpoint(void) {
   avb_config.codec_pins.i2c_scl = 7;
   avb_config.codec_pins.pa = 6;
   avb_config.codec_pins.pa_reverted = false;
+#ifdef CONFIG_EXAMPLE_AVB_CODEC_NONE
+  use_no_codec(&avb_config);
+#endif
 
   avb_start(&avb_config);
   ESP_LOGI(TAG, "AVB stack started on wifi port");
