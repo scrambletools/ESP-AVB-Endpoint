@@ -1,5 +1,4 @@
-# Wireless endpoint overrides for IDF_TARGET=esp32s3, a station on the
-# bridge's Wi-Fi. Chained on top of sdkconfig.defaults.
+# ESP32-S3 Wi-Fi station overrides, on top of sdkconfig.defaults.
 
 CONFIG_ESP_PTP_NUM_PORTS=1
 CONFIG_ESP_PTP_PORT0_MEDIUM_WIFI_FTM=y
@@ -27,8 +26,6 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_HEAP_TRACING_OFF=y
 # CONFIG_HEAP_TRACING_STANDALONE is not set
 
-# No S3 codec pin map here, and the C6 board's codec pins are the S3's USB lines.
 CONFIG_EXAMPLE_AVB_CODEC_NONE=y
 
-# The S3 module's flash cannot suspend; with this on, flash init asserts at boot.
 # CONFIG_SPI_FLASH_AUTO_SUSPEND is not set

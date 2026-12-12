@@ -1,5 +1,4 @@
-# Wireless endpoint overrides for IDF_TARGET=esp32c5, a station on the
-# bridge's Wi-Fi. Chained on top of sdkconfig.defaults.
+# ESP32-C5 Wi-Fi station overrides, on top of sdkconfig.defaults.
 
 CONFIG_ESP_PTP_NUM_PORTS=1
 CONFIG_ESP_PTP_PORT0_MEDIUM_WIFI_FTM=y
@@ -31,8 +30,6 @@ CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_HEAP_TRACING_OFF=y
 # CONFIG_HEAP_TRACING_STANDALONE is not set
 
-# No codec on the C5 boards, and no C5 codec pin map here.
 CONFIG_EXAMPLE_AVB_CODEC_NONE=y
 
-# Same as the C6 and S3 station builds: the generic flash driver cannot suspend.
 # CONFIG_SPI_FLASH_AUTO_SUSPEND is not set
