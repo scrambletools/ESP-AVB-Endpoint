@@ -621,6 +621,15 @@ menu "AVB Example Configuration"
             end and a digital echo of it is added to the mic, so its CPU
             cost and echo reduction can be measured with nothing played.
 
+    config EXAMPLE_AVB_AEC_SELFTEST_DOUBLE_TALK
+        bool "Add a synthetic near-end talker to the self-test"
+        default n
+        depends on EXAMPLE_AVB_AEC_SELFTEST
+        help
+            A second, independent speech-like signal is added to the mic,
+            6 dB below the far end, so the self-test also covers
+            double-talk.
+
     config EXAMPLE_AVB_AEC_BENCH_CYCLE
         bool "Cycle canceller modes (benchmark)"
         default n

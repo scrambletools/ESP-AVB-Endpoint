@@ -277,28 +277,37 @@ static void bench_next(void) {
  * bursts and pauses) replaces the playout as the reference, and a
  * digital echo of it (-6 dB at 20 ms, -14 dB at 35 ms) is added to the
  * mic. Nothing reaches the speaker. Runs in the hook (IRAM). */
-static uint32_t s_lcg = 1;
-static float s_lp1, s_lp2, s_env, s_env_target;
-static uint32_t s_syl_left;
+typedef struct {
+  uint32_t lcg;
+  float lp1, lp2, env, env_target;
+  uint32_t syl_left;
+  float gain;
+} selftest_voice_t;
+
+static selftest_voice_t s_far = {.lcg = 1, .gain = 2.0f};
 static int32_t s_echo_line[2048];
 static uint32_t s_echo_w;
 
-static inline IRAM_ATTR int32_t selftest_far(void) {
-  s_lcg = s_lcg * 1664525u + 1013904223u;
-  float n = (float)(int32_t)s_lcg * (1.f / 2147483648.f);
-  s_lp1 += 0.18f * (n - s_lp1);
-  s_lp2 += 0.18f * (s_lp1 - s_lp2);
-  if (s_syl_left == 0) {
-    s_lcg = s_lcg * 1664525u + 1013904223u;
-    uint32_t r = s_lcg >> 20; /* 0..4095 */
-    bool on = s_env_target == 0.f;
-    s_env_target = on ? 1.f : 0.f;
-    s_syl_left = (on ? 4800u : 3600u) + r;
+static inline IRAM_ATTR int32_t selftest_voice(selftest_voice_t *v) {
+  v->lcg = v->lcg * 1664525u + 1013904223u;
+  float n = (float)(int32_t)v->lcg * (1.f / 2147483648.f);
+  v->lp1 += 0.18f * (n - v->lp1);
+  v->lp2 += 0.18f * (v->lp1 - v->lp2);
+  if (v->syl_left == 0) {
+    v->lcg = v->lcg * 1664525u + 1013904223u;
+    uint32_t r = v->lcg >> 20; /* 0..4095 */
+    bool on = v->env_target == 0.f;
+    v->env_target = on ? 1.f : 0.f;
+    v->syl_left = (on ? 4800u : 3600u) + r;
   }
-  s_syl_left--;
-  s_env += 0.002f * (s_env_target - s_env);
-  return (int32_t)(s_lp2 * s_env * 8388607.f * 2.0f);
+  v->syl_left--;
+  v->env += 0.002f * (v->env_target - v->env);
+  return (int32_t)(v->lp2 * v->env * 8388607.f * v->gain);
 }
+
+#if CONFIG_EXAMPLE_AVB_AEC_SELFTEST_DOUBLE_TALK
+static selftest_voice_t s_near = {.lcg = 7, .gain = 1.0f};
+#endif
 #endif
 
 static int16_t *s_mic16, *s_ref16, *s_out16;
@@ -544,10 +553,13 @@ IRAM_ATTR void avb_talker_capture_hook(uint8_t *capture, const uint8_t *playout,
     int32_t mic = (int32_t)(y >= 0.f ? y + 0.5f : y - 0.5f);
     int32_t ref = (be24(ply) + be24(ply + 4)) / 2;
 #if CONFIG_EXAMPLE_AVB_AEC_SELFTEST
-    int32_t far = selftest_far();
+    int32_t far = selftest_voice(&s_far);
     s_echo_line[s_echo_w & 2047] = far;
     mic += s_echo_line[(s_echo_w - 960) & 2047] / 2 +
            s_echo_line[(s_echo_w - 1680) & 2047] / 5;
+#if CONFIG_EXAMPLE_AVB_AEC_SELFTEST_DOUBLE_TALK
+    mic += selftest_voice(&s_near);
+#endif
     s_echo_w++;
     ref = far;
 #endif
