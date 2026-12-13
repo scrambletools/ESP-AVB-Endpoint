@@ -594,8 +594,8 @@ menu "AVB Example Configuration"
         help
             Time the canceller task has, after a 32 ms frame has filled,
             to process it and hand it to the talker. Adds to both
-            channels' delay. Output that isn't ready in time goes out as
-            silence on channel 0. The worst frame on the P4 with a
+            channels' delay. Output that isn't ready in time is replaced
+            by the raw mic on channel 0. The worst frame on the P4 with a
             listener running was 21 ms, yet 32 ms still left about 2%
             of channel 0 silent while the far end played; 64 left none.
 

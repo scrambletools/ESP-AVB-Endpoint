@@ -13,8 +13,9 @@
  *              amount so both channels stay sample aligned.
  * The fixed delay is the start-up fill plus the converters' group delay
  * (measured at start with an impulse), the mic lead over the reference
- * and the canceller's one-frame lag. A late frame is sent as silence and
- * made up by skipping, so alignment holds. Needs PSRAM (ESP-SR allocates
+ * and the canceller's one-frame lag. Where the cleaned output runs dry,
+ * channel 0 carries the aligned raw mic, and the late output is made up
+ * by skipping, so alignment holds. Needs PSRAM (ESP-SR allocates
  * from it); 48 kHz streams only. CONFIG_EXAMPLE_AVB_AEC_SELFTEST and
  * _BENCH_CYCLE measure cost and echo reduction with nothing played.
  */
@@ -450,6 +451,7 @@ IRAM_ATTR void avb_talker_capture_hook(uint8_t *capture, const uint8_t *playout,
         clean = s_out[ot & (AEC_OUT_CAP - 1)];
         ot++;
       } else {
+        clean = raw;
         s_out_underrun++;
         if (s_never)
           s_never--; /* the output of a dropped input: nothing to skip */
