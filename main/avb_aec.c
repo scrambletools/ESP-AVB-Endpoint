@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "esp_aec.h"
@@ -84,6 +85,20 @@ static float s_dc_x1, s_dc_y1;
 
 /* Stats. */
 static uint32_t s_in_overflow, s_out_underrun, s_blocks, s_max_us;
+
+/* The hook queues each dry run and a low-priority task logs them. */
+#define AEC_BURST_CAP 32
+#define AEC_BURST_RUN_GAP_US 500000
+typedef struct {
+  int64_t start_us;
+  uint32_t samples;
+} aec_burst_t;
+static aec_burst_t s_bursts[AEC_BURST_CAP];
+static _Atomic uint32_t s_burst_head, s_burst_tail;
+static uint32_t s_bursts_lost;
+static bool s_dry;
+static int64_t s_dry_start_us;
+static uint32_t s_dry_samples;
 static double s_e_mic, s_e_ref, s_e_out;
 
 static inline int32_t be24(const uint8_t *p) {
@@ -199,6 +214,9 @@ static int converter_delay(void) {
 static char s_mode_name[32] = "?";
 #define AEC_FRAME_MAX 2048 /* 16 kHz samples; ESP-SR frames are 256 or 512 */
 static uint32_t s_dropped_blocks, s_sum_us;
+/* Per 10 s window: block lateness, output slack before running dry, wake gaps. */
+static uint32_t s_late_max_us, s_late8, s_late16, s_late32, s_wake_gap_max_us;
+static int32_t s_slack_min_us = INT32_MAX;
 
 static aec_handle_t *aec_make(aec_mode_t mode, int filter) {
   aec_config_t cfg = {
@@ -290,6 +308,11 @@ static interp_t s_up;
 static void out_push(const int16_t *out16) {
   uint32_t oh = atomic_load_explicit(&s_out_head, memory_order_relaxed);
   uint32_t ot = atomic_load_explicit(&s_out_tail, memory_order_acquire);
+  if (s_started) {
+    int32_t slack_us = (int32_t)((uint64_t)(oh - ot) * 1000000u / AEC_RATE_IN);
+    if (slack_us < s_slack_min_us)
+      s_slack_min_us = slack_us;
+  }
   for (int i = 0; i < s_chunk; i++) {
     float o[AEC_DECIM];
     interp_push(&s_up, (float)out16[i], o);
@@ -315,6 +338,15 @@ static void aec_run_ready(void) {
     uint32_t head = atomic_load_explicit(&s_in_head, memory_order_acquire);
     if (head - tail < (uint32_t)s_block)
       return;
+    /* Input queued beyond this block: how long ago it was complete. */
+    uint32_t late_us =
+        (uint32_t)((uint64_t)(head - tail - (uint32_t)s_block) * 1000000u /
+                   AEC_RATE_IN);
+    if (late_us > s_late_max_us)
+      s_late_max_us = late_us;
+    s_late8 += late_us > 8000;
+    s_late16 += late_us > 16000;
+    s_late32 += late_us > 32000;
     int got = 0;
     for (int i = 0; i < s_block; i++) {
       aec_pair_t pr = s_in[(tail + i) & (AEC_IN_CAP - 1)];
@@ -354,11 +386,63 @@ static void aec_run_ready(void) {
   atomic_store_explicit(&s_in_tail, tail, memory_order_release);
 }
 
+static void aec_log_burst_run(int64_t first_us, int64_t last_end_us,
+                              uint32_t bursts, uint32_t samples,
+                              uint32_t longest) {
+  ESP_LOGW(TAG,
+           "output ran dry %lu times from %lld ms over %lld ms: %lu us raw "
+           "in all, longest %lu us, %lu bursts lost",
+           (unsigned long)bursts, (long long)(first_us / 1000),
+           (long long)((last_end_us - first_us) / 1000),
+           (unsigned long)((uint64_t)samples * 1000000u / AEC_RATE_IN),
+           (unsigned long)((uint64_t)longest * 1000000u / AEC_RATE_IN),
+           (unsigned long)s_bursts_lost);
+}
+
+static void aec_burst_log_task(void *arg) {
+  (void)arg;
+  int64_t first_us = 0, last_end_us = 0;
+  uint32_t bursts = 0, samples = 0, longest = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+    uint32_t bt = atomic_load_explicit(&s_burst_tail, memory_order_relaxed);
+    while (bt != atomic_load_explicit(&s_burst_head, memory_order_acquire)) {
+      aec_burst_t burst = s_bursts[bt % AEC_BURST_CAP];
+      bt++;
+      atomic_store_explicit(&s_burst_tail, bt, memory_order_release);
+      if (bursts && burst.start_us - last_end_us > AEC_BURST_RUN_GAP_US) {
+        aec_log_burst_run(first_us, last_end_us, bursts, samples, longest);
+        bursts = 0;
+      }
+      if (!bursts) {
+        first_us = burst.start_us;
+        samples = 0;
+        longest = 0;
+      }
+      bursts++;
+      samples += burst.samples;
+      if (burst.samples > longest)
+        longest = burst.samples;
+      last_end_us = burst.start_us +
+                    (int64_t)burst.samples * 1000000 / AEC_RATE_IN;
+    }
+    if (bursts && esp_timer_get_time() - last_end_us > AEC_BURST_RUN_GAP_US) {
+      aec_log_burst_run(first_us, last_end_us, bursts, samples, longest);
+      bursts = 0;
+    }
+  }
+}
+
 static void aec_task(void *arg) {
   (void)arg;
   int64_t next_log = esp_timer_get_time() + 10000000;
+  int64_t last_wake = esp_timer_get_time();
   for (;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    int64_t woke = esp_timer_get_time();
+    if ((uint32_t)(woke - last_wake) > s_wake_gap_max_us)
+      s_wake_gap_max_us = (uint32_t)(woke - last_wake);
+    last_wake = woke;
     aec_run_ready();
     int64_t now = esp_timer_get_time();
     if (now >= next_log) {
@@ -379,6 +463,16 @@ static void aec_task(void *arg) {
                out_db, mic_db - out_db, (unsigned long)s_dropped_blocks,
                (unsigned long)s_in_overflow, (unsigned long)s_out_underrun,
                (unsigned long)s_owed, (unsigned long)s_delay);
+      ESP_LOGI(TAG,
+               "late max=%luus >8ms=%lu >16ms=%lu >32ms=%lu slack_min=%ldus "
+               "wake_gap_max=%luus",
+               (unsigned long)s_late_max_us, (unsigned long)s_late8,
+               (unsigned long)s_late16, (unsigned long)s_late32,
+               (long)(s_slack_min_us == INT32_MAX ? -1 : s_slack_min_us),
+               (unsigned long)s_wake_gap_max_us);
+      s_late_max_us = s_late8 = s_late16 = s_late32 = 0;
+      s_wake_gap_max_us = 0;
+      s_slack_min_us = INT32_MAX;
       s_blocks = 0;
       s_max_us = 0;
       s_sum_us = 0;
@@ -450,9 +544,27 @@ IRAM_ATTR void avb_talker_capture_hook(uint8_t *capture, const uint8_t *playout,
       if (oh != ot) {
         clean = s_out[ot & (AEC_OUT_CAP - 1)];
         ot++;
+        if (s_dry) {
+          s_dry = false;
+          uint32_t bh = atomic_load_explicit(&s_burst_head, memory_order_relaxed);
+          if (bh - atomic_load_explicit(&s_burst_tail, memory_order_acquire) <
+              AEC_BURST_CAP) {
+            s_bursts[bh % AEC_BURST_CAP] =
+                (aec_burst_t){s_dry_start_us, s_dry_samples};
+            atomic_store_explicit(&s_burst_head, bh + 1, memory_order_release);
+          } else {
+            s_bursts_lost++;
+          }
+        }
       } else {
         clean = raw;
         s_out_underrun++;
+        if (!s_dry) {
+          s_dry = true;
+          s_dry_start_us = esp_timer_get_time();
+          s_dry_samples = 0;
+        }
+        s_dry_samples++;
         if (s_never)
           s_never--; /* the output of a dropped input: nothing to skip */
         else
@@ -530,6 +642,9 @@ void avb_aec_start(void) {
     ESP_LOGE(TAG, "no AEC task; capture passes through");
     return;
   }
+  if (xTaskCreatePinnedToCore(aec_burst_log_task, "avb_aec_log", 3072, NULL, 1,
+                              NULL, 1) != pdPASS)
+    ESP_LOGW(TAG, "no burst log task");
   s_ready = true;
   /* The hook's queues are in PSRAM, which faults while the flash is
    * erased or written: firmware uploads over ATDECC must stop the
