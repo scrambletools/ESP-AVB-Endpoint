@@ -57,3 +57,7 @@ if(IDF_TARGET STREQUAL "esp32c6")
 else()
     idf_component_register(SRCS ${srcs} LDFRAGMENTS linker.lf)
 endif()
+
+if(CONFIG_EXAMPLE_AVB_AEC)
+    set_source_files_properties(avb_aec.c PROPERTIES COMPILE_OPTIONS "-O2")
+endif()

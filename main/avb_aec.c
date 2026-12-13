@@ -99,7 +99,8 @@ static uint32_t s_bursts_lost;
 static bool s_dry;
 static int64_t s_dry_start_us;
 static uint32_t s_dry_samples;
-static double s_e_mic, s_e_ref, s_e_out;
+static int64_t s_e_mic, s_e_ref, s_e_out;
+static uint32_t s_in_sum_us, s_in_max_us, s_out_sum_us, s_out_max_us;
 
 static inline int32_t be24(const uint8_t *p) {
   return ((int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -144,46 +145,47 @@ static void fir_design(void) {
 }
 
 /* 48 -> 16 kHz: one output per AEC_DECIM inputs. */
+/* Each sample is stored twice so the taps read one contiguous run. */
 typedef struct {
-  float hist[AEC_FIR_TAPS];
+  float hist[2 * AEC_FIR_TAPS];
   int pos;   /* next write slot */
   int phase; /* inputs since the last output */
 } decim_t;
 
 static bool decim_push(decim_t *d, float x, float *y) {
   d->hist[d->pos] = x;
-  d->pos = (d->pos + 1) % AEC_FIR_TAPS;
+  d->hist[d->pos + AEC_FIR_TAPS] = x;
+  if (++d->pos == AEC_FIR_TAPS)
+    d->pos = 0;
   if (++d->phase < AEC_DECIM)
     return false;
   d->phase = 0;
+  const float *oldest = &d->hist[d->pos];
   float acc = 0.f;
-  int k = d->pos; /* oldest */
-  for (int i = AEC_FIR_TAPS - 1; i >= 0; i--) {
-    acc += s_fir[i] * d->hist[k];
-    k = (k + 1) % AEC_FIR_TAPS;
-  }
+  for (int i = 0; i < AEC_FIR_TAPS; i++)
+    acc += s_fir[AEC_FIR_TAPS - 1 - i] * oldest[i];
   *y = acc;
   return true;
 }
 
 /* 16 -> 48 kHz: zero-stuff by AEC_DECIM, the same low-pass, gain 3. */
 typedef struct {
-  float hist[AEC_FIR_PHASE_TAPS];
+  float hist[2 * AEC_FIR_PHASE_TAPS];
   int pos;
 } interp_t;
 
 static void interp_push(interp_t *t, float x, float out[AEC_DECIM]) {
   t->hist[t->pos] = x;
+  t->hist[t->pos + AEC_FIR_PHASE_TAPS] = x;
+  const float *newest = &t->hist[t->pos + AEC_FIR_PHASE_TAPS];
   for (int p = 0; p < AEC_DECIM; p++) {
     float acc = 0.f;
-    int k = t->pos; /* newest */
-    for (int j = 0; p + AEC_DECIM * j < AEC_FIR_TAPS; j++) {
-      acc += s_fir[p + AEC_DECIM * j] * t->hist[k];
-      k = (k + AEC_FIR_PHASE_TAPS - 1) % AEC_FIR_PHASE_TAPS;
-    }
+    for (int j = 0; p + AEC_DECIM * j < AEC_FIR_TAPS; j++)
+      acc += s_fir[p + AEC_DECIM * j] * newest[-j];
     out[p] = acc * AEC_DECIM;
   }
-  t->pos = (t->pos + 1) % AEC_FIR_PHASE_TAPS;
+  if (++t->pos == AEC_FIR_PHASE_TAPS)
+    t->pos = 0;
 }
 
 /* Converter round trip, in 48 kHz samples: an impulse through fresh
@@ -347,6 +349,7 @@ static void aec_run_ready(void) {
     s_late8 += late_us > 8000;
     s_late16 += late_us > 16000;
     s_late32 += late_us > 32000;
+    int64_t t_in = esp_timer_get_time();
     int got = 0;
     for (int i = 0; i < s_block; i++) {
       aec_pair_t pr = s_in[(tail + i) & (AEC_IN_CAP - 1)];
@@ -362,18 +365,27 @@ static void aec_run_ready(void) {
     }
     atomic_store_explicit(&s_in_tail, tail + s_block, memory_order_release);
     int64_t t0 = esp_timer_get_time();
+    uint32_t in_us = (uint32_t)(t0 - t_in);
+    s_in_sum_us += in_us;
+    if (in_us > s_in_max_us)
+      s_in_max_us = in_us;
     aec_process(s_aec, mic16, ref16, out16);
     uint32_t took = (uint32_t)(esp_timer_get_time() - t0);
     if (took > s_max_us)
       s_max_us = took;
     s_sum_us += took;
     s_blocks++;
+    int64_t t_out = esp_timer_get_time();
     for (int i = 0; i < s_chunk; i++) {
-      s_e_mic += (double)mic16[i] * mic16[i];
-      s_e_ref += (double)ref16[i] * ref16[i];
-      s_e_out += (double)out16[i] * out16[i];
+      s_e_mic += (int32_t)mic16[i] * mic16[i];
+      s_e_ref += (int32_t)ref16[i] * ref16[i];
+      s_e_out += (int32_t)out16[i] * out16[i];
     }
     out_push(out16);
+    uint32_t out_us = (uint32_t)(esp_timer_get_time() - t_out);
+    s_out_sum_us += out_us;
+    if (out_us > s_out_max_us)
+      s_out_max_us = out_us;
   }
   uint32_t tail = atomic_load_explicit(&s_in_tail, memory_order_relaxed);
   uint32_t head = atomic_load_explicit(&s_in_head, memory_order_acquire);
@@ -433,8 +445,18 @@ static void aec_burst_log_task(void *arg) {
   }
 }
 
+static uint32_t task_run_time_us(TaskHandle_t task) {
+  TaskStatus_t status;
+  vTaskGetInfo(task, &status, pdFALSE, eRunning);
+  return (uint32_t)status.ulRunTimeCounter;
+}
+
 static void aec_task(void *arg) {
   (void)arg;
+  TaskHandle_t idle0 = xTaskGetIdleTaskHandleForCore(0);
+  uint32_t task_run_prev = task_run_time_us(s_task);
+  uint32_t idle0_run_prev = task_run_time_us(idle0);
+  int64_t window_start = esp_timer_get_time();
   int64_t next_log = esp_timer_get_time() + 10000000;
   int64_t last_wake = esp_timer_get_time();
   for (;;) {
@@ -470,6 +492,23 @@ static void aec_task(void *arg) {
                (unsigned long)s_late16, (unsigned long)s_late32,
                (long)(s_slack_min_us == INT32_MAX ? -1 : s_slack_min_us),
                (unsigned long)s_wake_gap_max_us);
+      uint32_t task_run = task_run_time_us(s_task);
+      uint32_t idle0_run = task_run_time_us(idle0);
+      float window_us = (float)(now - window_start);
+      uint32_t passes = s_blocks ? s_blocks : 1;
+      ESP_LOGI(TAG,
+               "cost in avg=%luus max=%luus, out avg=%luus max=%luus, task "
+               "cpu=%.1f%%, core 0 idle=%.1f%%",
+               (unsigned long)(s_in_sum_us / passes),
+               (unsigned long)s_in_max_us,
+               (unsigned long)(s_out_sum_us / passes),
+               (unsigned long)s_out_max_us,
+               100.f * (float)(task_run - task_run_prev) / window_us,
+               100.f * (float)(idle0_run - idle0_run_prev) / window_us);
+      task_run_prev = task_run;
+      idle0_run_prev = idle0_run;
+      window_start = now;
+      s_in_sum_us = s_in_max_us = s_out_sum_us = s_out_max_us = 0;
       s_late_max_us = s_late8 = s_late16 = s_late32 = 0;
       s_wake_gap_max_us = 0;
       s_slack_min_us = INT32_MAX;
