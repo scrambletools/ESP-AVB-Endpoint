@@ -657,7 +657,7 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
 #if CAMERA_HAS_RAW
 #include "driver/ppa.h"
 
-#define CAMERA_RAW_BYTES (CAMERA_RAW_WIDTH * CAMERA_RAW_HEIGHT * 3 / 2)
+#define CAMERA_RAW_BYTES (CAMERA_RAW_WIDTH * CAMERA_RAW_HEIGHT * 2)
 #define CAMERA_RAW_ALIGN 128
 
 static ppa_client_handle_t s_ppa;
@@ -673,7 +673,15 @@ static bool raw_open(void) {
   return s_raw_picture != NULL;
 }
 
-/* Scales a captured 4:2:0 frame down to the raw picture and hands it on. */
+static void raw_close(void) {
+  heap_caps_free(s_raw_picture);
+  s_raw_picture = NULL;
+  if (s_ppa)
+    ppa_unregister_client(s_ppa);
+  s_ppa = NULL;
+}
+
+/* Scales a captured 4:2:0 frame down to a 4:2:2 UYVY picture and hands it on. */
 static bool raw_run(const uint8_t *frame, uint32_t width, uint32_t height,
                     int64_t capture_us) {
   int64_t start = esp_timer_get_time();
@@ -683,12 +691,16 @@ static bool raw_run(const uint8_t *frame, uint32_t width, uint32_t height,
              .pic_h = height,
              .block_w = width,
              .block_h = height,
-             .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+             .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+             .yuv_range = PPA_COLOR_RANGE_LIMIT,
+             .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT709},
       .out = {.buffer = s_raw_picture,
               .buffer_size = CAMERA_RAW_BYTES,
               .pic_w = CAMERA_RAW_WIDTH,
               .pic_h = CAMERA_RAW_HEIGHT,
-              .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+              .srm_cm = PPA_SRM_COLOR_MODE_YUV422_UYVY,
+              .yuv_range = PPA_COLOR_RANGE_LIMIT,
+              .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT709},
       .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
       .scale_x = (float)CAMERA_RAW_WIDTH / (float)width,
       .scale_y = (float)CAMERA_RAW_HEIGHT / (float)height,
@@ -850,6 +862,10 @@ static void pipeline_close(int fd, camera_pipeline_t *pipe) {
 #if CAMERA_ENCODE
   encoder_close(&pipe->encoder);
 #endif
+#if CAMERA_HAS_RAW
+  if (pipe->codec == CAMERA_RAW)
+    raw_close();
+#endif
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (pipe->streaming)
     ioctl(fd, VIDIOC_STREAMOFF, &type);
@@ -899,9 +915,11 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
     ESP_LOGE(TAG, "CAMERA,no format");
     return false;
   }
-  /* The ISP turns the sensor's RAW into YUV 4:2:0, both encoders' input;
-   * keep the sensor's size. */
+  /* ISP output: 4:2:0, full-range BT.601 for JPEG, BT.709 limited otherwise. */
   format.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
+  bool jfif = pipe->codec == CAMERA_MJPEG;
+  format.fmt.pix.quantization = jfif ? V4L2_QUANTIZATION_FULL_RANGE : V4L2_QUANTIZATION_LIM_RANGE;
+  format.fmt.pix.ycbcr_enc = jfif ? V4L2_YCBCR_ENC_601 : V4L2_YCBCR_ENC_709;
   if (ioctl(fd, VIDIOC_S_FMT, &format) != 0) {
     ESP_LOGW(TAG, "CAMERA,YUV 4:2:0 refused; keeping the default format");
     ioctl(fd, VIDIOC_G_FMT, &format);
