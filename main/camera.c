@@ -52,6 +52,7 @@
 #define CAMERA_RAW_HEIGHT 240
 #define CAMERA_RAW_SCALE 4
 #define CAMERA_RAW_LATENCY_US 30000
+#define CAMERA_RATE_SLACK_US 500
 
 #define OV5647_VTS_HIGH 0x380e
 #define OV5647_VTS_LOW 0x380f
@@ -1103,6 +1104,9 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
   unsigned level = 0;
   int64_t window_start = esp_timer_get_time();
   int64_t estimate_us = 0, interval_us = mode_interval_us(pipe->mode);
+  /* Frames over the rate cap are skipped until the sensor is trimmed. */
+  const int64_t cap_us = 1000000 / CONFIG_EXAMPLE_CAMERA_MAX_FPS;
+  int64_t last_capture_us = 0, credit_us = 0;
   while (atomic_load(&s_want) == want) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP};
@@ -1112,12 +1116,24 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       continue;
     }
     int64_t capture_us = capture_time(esp_timer_get_time(), &estimate_us, &interval_us);
+    bool keep = true;
+    if (last_capture_us) {
+      credit_us += capture_us - last_capture_us;
+      if (credit_us > 2 * cap_us)
+        credit_us = 2 * cap_us;
+      keep = credit_us >= cap_us - CAMERA_RATE_SLACK_US;
+      if (keep)
+        credit_us -= cap_us;
+    }
+    last_capture_us = capture_us;
     if ((buffer.flags & V4L2_BUF_FLAG_DONE) && buffer.index < CAMERA_BUFFERS) {
       captured++;
       window_captured++;
       window_raw_bytes += buffer.bytesused;
       if (window_captured == 1)
         level = level_of(pipe->buffers[buffer.index], buffer.bytesused);
+    }
+    if (keep && (buffer.flags & V4L2_BUF_FLAG_DONE) && buffer.index < CAMERA_BUFFERS) {
 #if CAMERA_HAS_RAW
       if (pipe->codec == CAMERA_RAW &&
           !raw_run(pipe->buffers[buffer.index], pipe->width, pipe->height, capture_us))
