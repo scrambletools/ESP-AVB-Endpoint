@@ -520,11 +520,11 @@ menu "AVB Example Configuration"
         int "H.264 IDR period (frames)"
         depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 1 120
-        default 30
+        default 27
         help
-            Frames from one IDR to the next. 30 is just under a second at
-            the OV5647's 32.4 fps, so a listener that joins late gets a
-            picture within a second.
+            Frames from one IDR to the next. 27 is 0.9 s at the 30 fps cap,
+            inside the IDR-per-second of tsLAN Basic Video; the camera
+            forces one sooner when the frame rate drops.
 
     config EXAMPLE_CAMERA_H264_MIN_QP
         int "H.264 minimum QP"

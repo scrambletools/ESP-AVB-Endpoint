@@ -269,6 +269,9 @@ static camera_video_window_t s_video_window;
  * (H.264 only). */
 static atomic_bool s_want_idr;
 static bool s_forcing_idr; /* camera task */
+/* An IDR at least this often (tsLAN Basic Video BV-08), forced if due. */
+#define CAMERA_IDR_MAX_US 950000
+static int64_t s_last_idr_us;
 
 static void camera_want_keyframe(void *context) {
   (void)context;
@@ -619,6 +622,8 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
   int fd = encoder->fd;
   bool h264 = encoder->codec == CAMERA_H264;
 #if CAMERA_VIDEO_STREAM
+  if (h264 && s_last_idr_us && esp_timer_get_time() - s_last_idr_us > CAMERA_IDR_MAX_US)
+    atomic_store(&s_want_idr, true);
   if (h264 && !s_forcing_idr && atomic_exchange(&s_want_idr, false)) {
     if (encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, 1))
       s_forcing_idr = true;
@@ -642,6 +647,8 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
     bool key = camera_encoded(encoder->codec, encoder->capture_buffer, out.bytesused,
                               capture_us, esp_timer_get_time() - start);
 #if CAMERA_VIDEO_STREAM
+    if (h264 && key)
+      s_last_idr_us = esp_timer_get_time();
     /* The IDR is out: back to the configured period. */
     if (h264 && s_forcing_idr && key) {
       encoder_set(fd, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_CAMERA_H264_GOP);
@@ -983,6 +990,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
 #if CAMERA_VIDEO_STREAM
   camera_rate_reset();
   s_forcing_idr = false;
+  s_last_idr_us = 0;
   atomic_store(&s_want_idr, false);
 #endif
   uint32_t tenths = 10000000 / mode_interval_us(pipe->mode);
