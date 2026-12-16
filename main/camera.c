@@ -47,6 +47,24 @@
 #define CAMERA_SENSOR_MODES_MAX 16
 #define CAMERA_RETRY_MS 1000
 
+#define OV5647_VTS_HIGH 0x380e
+#define OV5647_VTS_LOW 0x380f
+#define OV5647_BAND_STEP50_HIGH 0x3a08
+#define OV5647_BAND_STEP50_LOW 0x3a09
+#define OV5647_BAND_STEP60_HIGH 0x3a0a
+#define OV5647_BAND_STEP60_LOW 0x3a0b
+#define OV5647_MAX_BANDS60 0x3a0d
+#define OV5647_MAX_BANDS50 0x3a0e
+#define OV5647_LIGHT_FREQ 0x3c00
+#define OV5647_LIGHT_FREQ_CTRL 0x3c01
+#define OV5647_LIGHT_FREQ_50HZ 0x04
+#define OV5647_LIGHT_FREQ_MANUAL 0x80
+#if CONFIG_EXAMPLE_CAMERA_MAINS_50HZ
+#define CAMERA_MAINS_HZ 50
+#else
+#define CAMERA_MAINS_HZ 60
+#endif
+
 #if CONFIG_EXAMPLE_CAMERA_ENCODE_H264 || CONFIG_EXAMPLE_CAMERA_ENCODE_MJPEG
 #define CAMERA_ENCODE 1
 #endif
@@ -151,6 +169,13 @@ _Static_assert(CAMERA_MODE_COUNT > 0, "no OV5647 MIPI mode built in");
 #error "The camera needs an OV5647 MIPI default mode"
 #endif
 
+/* A mode's frame interval once capped at EXAMPLE_CAMERA_MAX_FPS. */
+static uint32_t mode_interval_us(size_t mode) {
+  uint32_t capped_us = 1000000 / CONFIG_EXAMPLE_CAMERA_MAX_FPS;
+  return s_modes[mode].frame_interval_us > capped_us ? s_modes[mode].frame_interval_us
+                                                     : capped_us;
+}
+
 static uint8_t camera_start_mode(void) {
   for (uint8_t i = 0; i < CAMERA_MODE_COUNT; i++)
     if (s_modes[i].height == CAMERA_START_HEIGHT)
@@ -245,7 +270,7 @@ esp_err_t camera_video_register(void) {
     modes[i] = (esp_avb_video_mode_t){
         .width = s_modes[i].width,
         .height = s_modes[i].height,
-        .frame_interval_us = s_modes[i].frame_interval_us,
+        .frame_interval_us = mode_interval_us(i),
         .latency_us = {s_modes[i].latency_us[0], s_modes[i].latency_us[1]},
     };
   }
@@ -617,18 +642,122 @@ typedef struct {
   uint32_t lengths[CAMERA_BUFFERS];
   bool buffers_requested;
   bool streaming;
+  uint8_t windows;
 #if CAMERA_ENCODE
   camera_encoder_t encoder;
 #endif
 } camera_pipeline_t;
+
+static bool sensor_reg(int fd, uint32_t reg, uint32_t *value, bool set) {
+  esp_cam_sensor_reg_val_t access = {.regaddr = reg, .value = set ? *value : 0};
+  struct v4l2_ext_control control = {
+      .id = set ? ESP_CAM_SENSOR_IOC_S_REG : ESP_CAM_SENSOR_IOC_G_REG,
+      .size = sizeof(access),
+      .p_u8 = (uint8_t *)&access,
+  };
+  struct v4l2_ext_controls controls = {
+      .ctrl_class = V4L2_CTRL_CLASS_ESP_CAM_IOCTL, .count = 1, .controls = &control};
+  if (ioctl(fd, VIDIOC_S_EXT_CTRLS, &controls) != 0)
+    return false;
+  if (!set)
+    *value = access.value;
+  return true;
+}
+
+static bool sensor_reg16(int fd, uint32_t high_reg, uint32_t *value) {
+  uint32_t high, low;
+  if (!sensor_reg(fd, high_reg, &high, false) || !sensor_reg(fd, high_reg + 1, &low, false))
+    return false;
+  *value = (high << 8) | low;
+  return true;
+}
+
+/* The current mode's own frame length and rate, before the cap. */
+static uint32_t s_native_vts;
+static uint8_t s_native_fps;
+
+static void sensor_note_native(int fd, uint8_t fps) {
+  s_native_fps = sensor_reg16(fd, OV5647_VTS_HIGH, &s_native_vts) ? fps : 0;
+}
+
+static void sensor_set_max_bands(int fd, uint32_t vts, uint32_t step_reg, uint32_t max_reg) {
+  uint32_t step;
+  if (sensor_reg16(fd, step_reg, &step) && step) {
+    uint32_t bands = (vts - 4) / step;
+    sensor_reg(fd, max_reg, &bands, true);
+  }
+}
+
+/* Caps the frame rate and fixes the anti-banding to the mains frequency. */
+static void sensor_apply_limits(int fd) {
+  uint32_t vts = s_native_vts;
+  if (s_native_fps > CONFIG_EXAMPLE_CAMERA_MAX_FPS && s_native_vts) {
+    vts = s_native_vts * s_native_fps / CONFIG_EXAMPLE_CAMERA_MAX_FPS;
+    uint32_t high = vts >> 8, low = vts & 0xff;
+    if (!sensor_reg(fd, OV5647_VTS_HIGH, &high, true) ||
+        !sensor_reg(fd, OV5647_VTS_LOW, &low, true))
+      ESP_LOGW(TAG, "CAMERA,frame length not set");
+  }
+  if (vts) {
+    sensor_set_max_bands(fd, vts, OV5647_BAND_STEP60_HIGH, OV5647_MAX_BANDS60);
+    sensor_set_max_bands(fd, vts, OV5647_BAND_STEP50_HIGH, OV5647_MAX_BANDS50);
+  }
+  uint32_t freq, ctrl;
+  if (sensor_reg(fd, OV5647_LIGHT_FREQ, &freq, false) &&
+      sensor_reg(fd, OV5647_LIGHT_FREQ_CTRL, &ctrl, false)) {
+    if (CAMERA_MAINS_HZ == 50)
+      freq |= OV5647_LIGHT_FREQ_50HZ;
+    else
+      freq &= ~OV5647_LIGHT_FREQ_50HZ;
+    ctrl |= OV5647_LIGHT_FREQ_MANUAL;
+    sensor_reg(fd, OV5647_LIGHT_FREQ, &freq, true);
+    sensor_reg(fd, OV5647_LIGHT_FREQ_CTRL, &ctrl, true);
+  }
+  ESP_LOGI(TAG, "CAMERA,sensor %u fps (VTS %" PRIu32 " to %" PRIu32 "), anti-banding %d Hz",
+           s_native_fps, s_native_vts, vts, CAMERA_MAINS_HZ);
+}
+
+/* Trims the frame length and band steps to the measured frame rate. */
+static void sensor_trim_rate(int fd, uint32_t measured_tenths) {
+  uint32_t vts;
+  uint32_t expected_tenths =
+      (s_native_fps < CONFIG_EXAMPLE_CAMERA_MAX_FPS ? s_native_fps : CONFIG_EXAMPLE_CAMERA_MAX_FPS) * 10;
+  if (!expected_tenths || measured_tenths * 100 < expected_tenths * 97 ||
+      !sensor_reg16(fd, OV5647_VTS_HIGH, &vts) || !vts)
+    return;
+  uint64_t lines_per_s = (uint64_t)measured_tenths * vts / 10;
+  uint32_t new_vts = vts;
+  if (measured_tenths > CONFIG_EXAMPLE_CAMERA_MAX_FPS * 10 + 2) {
+    new_vts = (uint32_t)(lines_per_s / CONFIG_EXAMPLE_CAMERA_MAX_FPS);
+    uint32_t high = new_vts >> 8, low = new_vts & 0xff;
+    sensor_reg(fd, OV5647_VTS_HIGH, &high, true);
+    sensor_reg(fd, OV5647_VTS_LOW, &low, true);
+  }
+  uint32_t steps[2][2] = {{OV5647_BAND_STEP60_HIGH, (uint32_t)(lines_per_s / 120)},
+                          {OV5647_BAND_STEP50_HIGH, (uint32_t)(lines_per_s / 100)}};
+  for (int i = 0; i < 2; i++) {
+    uint32_t high = steps[i][1] >> 8, low = steps[i][1] & 0xff;
+    sensor_reg(fd, steps[i][0], &high, true);
+    sensor_reg(fd, steps[i][0] + 1, &low, true);
+  }
+  sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP60_HIGH, OV5647_MAX_BANDS60);
+  sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP50_HIGH, OV5647_MAX_BANDS50);
+  ESP_LOGI(TAG,
+           "CAMERA,measured %" PRIu32 ".%" PRIu32 " fps: VTS %" PRIu32 " to %" PRIu32
+           ", band steps %" PRIu32 "/%" PRIu32 " lines",
+           measured_tenths / 10, measured_tenths % 10, vts, new_vts, steps[0][1], steps[1][1]);
+}
 
 /* Puts the sensor in a mode by its size, unless it is in it already. The
  * capture buffers must be freed first. */
 static bool sensor_set_mode(int fd, const camera_mode_t *mode) {
   esp_cam_sensor_format_t current = {0};
   if (ioctl(fd, VIDIOC_G_SENSOR_FMT, &current) == 0 && current.width == mode->width &&
-      current.height == mode->height)
+      current.height == mode->height) {
+    if (!s_native_vts)
+      sensor_note_native(fd, current.fps);
     return true;
+  }
   for (uint32_t i = 0; i < CAMERA_SENSOR_MODES_MAX; i++) {
     struct v4l2_sensor_format_enum entry = {.index = i};
     if (ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &entry) != 0)
@@ -641,6 +770,7 @@ static bool sensor_set_mode(int fd, const camera_mode_t *mode) {
       return false;
     }
     ESP_LOGI(TAG, "CAMERA,sensor mode %s", entry.format.name ? entry.format.name : "?");
+    sensor_note_native(fd, entry.format.fps);
     return true;
   }
   ESP_LOGE(TAG, "CAMERA,sensor has no %ux%u mode", mode->width, mode->height);
@@ -679,6 +809,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
 #endif
   if (pipe->mode >= CAMERA_MODE_COUNT || !sensor_set_mode(fd, &s_modes[pipe->mode]))
     return false;
+  sensor_apply_limits(fd);
 
   struct v4l2_format format = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
   if (ioctl(fd, VIDIOC_G_FMT, &format) != 0) {
@@ -741,7 +872,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
   s_forcing_idr = false;
   atomic_store(&s_want_idr, false);
 #endif
-  uint32_t tenths = 10000000 / s_modes[pipe->mode].frame_interval_us;
+  uint32_t tenths = 10000000 / mode_interval_us(pipe->mode);
   ESP_LOGI(TAG, "CAMERA,streaming %s %" PRIu32 "x%" PRIu32 " at %" PRIu32 ".%" PRIu32
            " fps into %d buffers",
            codec_name(pipe->codec), pipe->width, pipe->height, tenths / 10, tenths % 10,
@@ -790,6 +921,8 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
     if (span < CAMERA_REPORT_S * 1000000LL)
       continue;
     uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
+    if (++pipe->windows == 2)
+      sensor_trim_rate(fd, tenths);
     if (pipe->codec != CAMERA_RAW) {
       uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
       uint32_t encoded = s_window.frames ? s_window.frames : 1;

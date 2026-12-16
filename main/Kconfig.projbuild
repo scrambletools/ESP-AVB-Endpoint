@@ -476,6 +476,31 @@ menu "AVB Example Configuration"
             bool "MJPEG (hardware JPEG encoder)"
     endchoice
 
+    config EXAMPLE_CAMERA_MAX_FPS
+        int "Camera frame rate cap (fps)"
+        depends on EXAMPLE_CAMERA
+        range 5 60
+        default 30
+        help
+            An OV5647 mode faster than this is slowed to it by lengthening
+            its frame. At 30 fps MJPEG fits a 100 Mbit/s link with room
+            for audio, the H.264 encoder keeps up at 1280x960, and frames
+            stay in step with lights flickering at 120 Hz.
+
+    choice EXAMPLE_CAMERA_MAINS
+        prompt "Mains frequency for camera anti-banding"
+        depends on EXAMPLE_CAMERA
+        default EXAMPLE_CAMERA_MAINS_60HZ
+        help
+            The OV5647 keeps its exposure to whole periods of the light's
+            flicker at this mains frequency, instead of detecting it.
+
+        config EXAMPLE_CAMERA_MAINS_60HZ
+            bool "60 Hz"
+        config EXAMPLE_CAMERA_MAINS_50HZ
+            bool "50 Hz"
+    endchoice
+
     config EXAMPLE_CAMERA_H264_BITRATE
         int "H.264 bitrate (bit/s)"
         depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
