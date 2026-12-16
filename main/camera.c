@@ -807,17 +807,17 @@ static void sensor_apply_limits(int fd) {
 }
 
 /* Trims the frame length and band steps to the measured frame rate. */
-static void sensor_trim_rate(int fd, uint32_t measured_tenths) {
+static void sensor_trim_rate(int fd, uint32_t measured_mfps) {
   uint32_t vts;
-  uint32_t expected_tenths =
-      (s_native_fps < CONFIG_EXAMPLE_CAMERA_MAX_FPS ? s_native_fps : CONFIG_EXAMPLE_CAMERA_MAX_FPS) * 10;
-  if (!expected_tenths || measured_tenths * 100 < expected_tenths * 97 ||
+  uint32_t cap_mfps = CONFIG_EXAMPLE_CAMERA_MAX_FPS * 1000;
+  uint32_t expected_mfps = s_native_fps < CONFIG_EXAMPLE_CAMERA_MAX_FPS ? s_native_fps * 1000 : cap_mfps;
+  if (!expected_mfps || (uint64_t)measured_mfps * 100 < (uint64_t)expected_mfps * 97 ||
       !sensor_reg16(fd, OV5647_VTS_HIGH, &vts) || !vts)
     return;
-  uint64_t lines_per_s = (uint64_t)measured_tenths * vts / 10;
+  uint64_t lines_per_s = (uint64_t)measured_mfps * vts / 1000;
   uint32_t new_vts = vts;
-  if (measured_tenths > CONFIG_EXAMPLE_CAMERA_MAX_FPS * 10 + 2) {
-    new_vts = (uint32_t)(lines_per_s / CONFIG_EXAMPLE_CAMERA_MAX_FPS);
+  if (measured_mfps > cap_mfps) {
+    new_vts = (uint32_t)(((uint64_t)measured_mfps * vts + cap_mfps - 1) / cap_mfps);
     uint32_t high = new_vts >> 8, low = new_vts & 0xff;
     sensor_reg(fd, OV5647_VTS_HIGH, &high, true);
     sensor_reg(fd, OV5647_VTS_LOW, &low, true);
@@ -832,9 +832,9 @@ static void sensor_trim_rate(int fd, uint32_t measured_tenths) {
   sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP60_HIGH, OV5647_MAX_BANDS60);
   sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP50_HIGH, OV5647_MAX_BANDS50);
   ESP_LOGI(TAG,
-           "CAMERA,measured %" PRIu32 ".%" PRIu32 " fps: VTS %" PRIu32 " to %" PRIu32
+           "CAMERA,measured %" PRIu32 ".%03" PRIu32 " fps: VTS %" PRIu32 " to %" PRIu32
            ", band steps %" PRIu32 "/%" PRIu32 " lines",
-           measured_tenths / 10, measured_tenths % 10, vts, new_vts, steps[0][1], steps[1][1]);
+           measured_mfps / 1000, measured_mfps % 1000, vts, new_vts, steps[0][1], steps[1][1]);
 }
 
 /* Puts the sensor in a mode by its size, unless it is in it already. The
@@ -997,12 +997,31 @@ fail:
   return false;
 }
 
+/* Snaps the dequeue time to the frame grid and nudges the grid toward it. */
+static int64_t capture_time(int64_t dequeued_us, int64_t *estimate_us,
+                            int64_t *interval_us) {
+  if (*estimate_us == 0 || dequeued_us - *estimate_us > 8 * *interval_us ||
+      dequeued_us < *estimate_us) {
+    *estimate_us = dequeued_us;
+    return dequeued_us;
+  }
+  int64_t frames = (dequeued_us - *estimate_us + *interval_us / 2) / *interval_us;
+  if (frames < 1)
+    frames = 1;
+  int64_t predicted = *estimate_us + frames * *interval_us;
+  int64_t error = dequeued_us - predicted;
+  *estimate_us = predicted + error / 8;
+  *interval_us += error / (64 * frames);
+  return *estimate_us;
+}
+
 /* Runs the pipeline until a different one is wanted. */
 static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
   uint32_t captured = 0, window_captured = 0, errors = 0;
   uint64_t window_raw_bytes = 0;
   unsigned level = 0;
   int64_t window_start = esp_timer_get_time();
+  int64_t estimate_us = 0, interval_us = mode_interval_us(pipe->mode);
   while (atomic_load(&s_want) == want) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP};
@@ -1011,7 +1030,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
-    int64_t capture_us = esp_timer_get_time();
+    int64_t capture_us = capture_time(esp_timer_get_time(), &estimate_us, &interval_us);
     if ((buffer.flags & V4L2_BUF_FLAG_DONE) && buffer.index < CAMERA_BUFFERS) {
       captured++;
       window_captured++;
@@ -1040,7 +1059,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       continue;
     uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
     if (++pipe->windows == 2)
-      sensor_trim_rate(fd, tenths);
+      sensor_trim_rate(fd, (uint32_t)(1000000000LL / interval_us));
     if (pipe->codec != CAMERA_NONE) {
       uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
       uint32_t encoded = s_window.frames ? s_window.frames : 1;
