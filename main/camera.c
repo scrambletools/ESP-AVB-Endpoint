@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_video_device.h"
@@ -39,6 +40,7 @@
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 #include "sdkconfig.h"
+#include "soc/soc_caps.h"
 
 #define CAMERA_BUFFERS 3
 #define CAMERA_REPORT_S 5
@@ -46,6 +48,10 @@
 #define CAMERA_NAL_REPORT_FRAMES 3
 #define CAMERA_SENSOR_MODES_MAX 16
 #define CAMERA_RETRY_MS 1000
+#define CAMERA_RAW_WIDTH 320
+#define CAMERA_RAW_HEIGHT 240
+#define CAMERA_RAW_SCALE 4
+#define CAMERA_RAW_LATENCY_US 20000
 
 #define OV5647_VTS_HIGH 0x380e
 #define OV5647_VTS_LOW 0x380f
@@ -73,7 +79,8 @@
 typedef enum {
   CAMERA_MJPEG = 0,
   CAMERA_H264 = 1,
-  CAMERA_RAW = 2, /* capture only */
+  CAMERA_RAW = 2,  /* scaled, uncompressed pictures */
+  CAMERA_NONE = 3, /* capture only */
 } camera_codec_t;
 
 #define CAMERA_CODEC_BIT(codec) (1u << (codec))
@@ -87,9 +94,15 @@ typedef enum {
 #else
 #define CAMERA_HAS_MJPEG 0
 #endif
+#if CAMERA_VIDEO_STREAM && CONFIG_EXAMPLE_CAMERA_RAW_VIDEO && SOC_PPA_SUPPORTED
+#define CAMERA_HAS_RAW 1
+#else
+#define CAMERA_HAS_RAW 0
+#endif
 #define CAMERA_CODECS                                                          \
   ((CAMERA_HAS_H264 ? CAMERA_CODEC_BIT(CAMERA_H264) : 0) |                     \
-   (CAMERA_HAS_MJPEG ? CAMERA_CODEC_BIT(CAMERA_MJPEG) : 0))
+   (CAMERA_HAS_MJPEG ? CAMERA_CODEC_BIT(CAMERA_MJPEG) : 0) |                   \
+   (CAMERA_HAS_RAW ? CAMERA_CODEC_BIT(CAMERA_RAW) : 0))
 
 /* The codec it starts in. */
 #if CONFIG_EXAMPLE_CAMERA_ENCODE_H264
@@ -103,13 +116,14 @@ typedef enum {
 #error "MJPEG needs ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE"
 #endif
 #else
-#define CAMERA_START_CODEC CAMERA_RAW
+#define CAMERA_START_CODEC CAMERA_NONE
 #endif
 
 #if CAMERA_VIDEO_STREAM
 #include "esp_avb.h"
 _Static_assert((int)CAMERA_MJPEG == (int)ESP_AVB_VIDEO_CODEC_MJPEG &&
-                   (int)CAMERA_H264 == (int)ESP_AVB_VIDEO_CODEC_H264,
+                   (int)CAMERA_H264 == (int)ESP_AVB_VIDEO_CODEC_H264 &&
+                   (int)CAMERA_RAW == (int)ESP_AVB_VIDEO_CODEC_RAW,
                "camera and esp_avb number the codecs alike");
 #endif
 
@@ -186,7 +200,10 @@ static uint8_t camera_start_mode(void) {
 static const char *TAG = "camera";
 
 static const char *codec_name(camera_codec_t codec) {
-  return codec == CAMERA_H264 ? "H.264" : codec == CAMERA_MJPEG ? "MJPEG" : "raw";
+  return codec == CAMERA_H264    ? "H.264"
+         : codec == CAMERA_MJPEG ? "MJPEG"
+         : codec == CAMERA_RAW   ? "raw"
+                                 : "capture";
 }
 
 /* What the pipeline should run: (codec << 8) | mode. Written by
@@ -271,7 +288,8 @@ esp_err_t camera_video_register(void) {
         .width = s_modes[i].width,
         .height = s_modes[i].height,
         .frame_interval_us = mode_interval_us(i),
-        .latency_us = {s_modes[i].latency_us[0], s_modes[i].latency_us[1]},
+        .latency_us = {s_modes[i].latency_us[0], s_modes[i].latency_us[1],
+                       CAMERA_RAW_LATENCY_US},
     };
   }
   uint8_t start = camera_start_mode();
@@ -280,6 +298,9 @@ esp_err_t camera_video_register(void) {
       .codecs = CAMERA_CODECS,
       .codec = (esp_avb_video_codec_t)CAMERA_START_CODEC,
       .mjpeg_type = 1, /* MJPEG: the encoder is set to 4:2:0 */
+      .raw_width = CAMERA_RAW_WIDTH,
+      .raw_height = CAMERA_RAW_HEIGHT,
+      .raw_fps = CONFIG_EXAMPLE_CAMERA_MAX_FPS,
       .want_keyframe = camera_want_keyframe,
       .modes = modes,
       .mode_count = CAMERA_MODE_COUNT,
@@ -633,6 +654,54 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
 }
 #endif /* CAMERA_ENCODE */
 
+#if CAMERA_HAS_RAW
+#include "driver/ppa.h"
+
+#define CAMERA_RAW_BYTES (CAMERA_RAW_WIDTH * CAMERA_RAW_HEIGHT * 3 / 2)
+#define CAMERA_RAW_ALIGN 128
+
+static ppa_client_handle_t s_ppa;
+static uint8_t *s_raw_picture;
+
+static bool raw_open(void) {
+  ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+  if (!s_ppa && ppa_register_client(&config, &s_ppa) != ESP_OK)
+    return false;
+  if (!s_raw_picture)
+    s_raw_picture = heap_caps_aligned_calloc(CAMERA_RAW_ALIGN, 1, CAMERA_RAW_BYTES,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return s_raw_picture != NULL;
+}
+
+/* Scales a captured 4:2:0 frame down to the raw picture and hands it on. */
+static bool raw_run(const uint8_t *frame, uint32_t width, uint32_t height,
+                    int64_t capture_us) {
+  int64_t start = esp_timer_get_time();
+  ppa_srm_oper_config_t scale = {
+      .in = {.buffer = frame,
+             .pic_w = width,
+             .pic_h = height,
+             .block_w = width,
+             .block_h = height,
+             .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+      .out = {.buffer = s_raw_picture,
+              .buffer_size = CAMERA_RAW_BYTES,
+              .pic_w = CAMERA_RAW_WIDTH,
+              .pic_h = CAMERA_RAW_HEIGHT,
+              .srm_cm = PPA_SRM_COLOR_MODE_YUV420},
+      .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+      .scale_x = (float)CAMERA_RAW_WIDTH / (float)width,
+      .scale_y = (float)CAMERA_RAW_HEIGHT / (float)height,
+      .mode = PPA_TRANS_MODE_BLOCKING,
+  };
+  if (ppa_do_scale_rotate_mirror(s_ppa, &scale) != ESP_OK)
+    return false;
+  camera_encoded(CAMERA_RAW, s_raw_picture, CAMERA_RAW_BYTES, capture_us,
+                 esp_timer_get_time() - start);
+  return true;
+}
+#endif
+
 /* The capture side and encoder for one codec and sensor mode. */
 typedef struct {
   camera_codec_t codec;
@@ -804,6 +873,20 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
   memset(pipe, 0, sizeof(*pipe));
   pipe->codec = (camera_codec_t)(want >> 8);
   pipe->mode = (uint8_t)(want & 0xff);
+#if CAMERA_HAS_RAW
+  if (pipe->codec == CAMERA_RAW) {
+    pipe->mode = CAMERA_MODE_COUNT;
+    for (uint8_t i = 0; i < CAMERA_MODE_COUNT; i++)
+      if (s_modes[i].width == CAMERA_RAW_WIDTH * CAMERA_RAW_SCALE &&
+          s_modes[i].height == CAMERA_RAW_HEIGHT * CAMERA_RAW_SCALE)
+        pipe->mode = i;
+    if (pipe->mode == CAMERA_MODE_COUNT || !raw_open()) {
+      ESP_LOGE(TAG, "CAMERA,raw needs the %ux%u mode and the PPA",
+               CAMERA_RAW_WIDTH * CAMERA_RAW_SCALE, CAMERA_RAW_HEIGHT * CAMERA_RAW_SCALE);
+      return false;
+    }
+  }
+#endif
 #if CAMERA_ENCODE
   pipe->encoder.fd = -1;
 #endif
@@ -854,7 +937,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
     }
   }
 #if CAMERA_ENCODE
-  if (pipe->codec != CAMERA_RAW &&
+  if ((pipe->codec == CAMERA_MJPEG || pipe->codec == CAMERA_H264) &&
       !encoder_open(&pipe->encoder, pipe->codec, pipe->width, pipe->height))
     goto fail;
 #endif
@@ -905,8 +988,13 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       window_raw_bytes += buffer.bytesused;
       if (window_captured == 1)
         level = level_of(pipe->buffers[buffer.index], buffer.bytesused);
+#if CAMERA_HAS_RAW
+      if (pipe->codec == CAMERA_RAW &&
+          !raw_run(pipe->buffers[buffer.index], pipe->width, pipe->height, capture_us))
+        errors++;
+#endif
 #if CAMERA_ENCODE
-      if (pipe->codec != CAMERA_RAW &&
+      if ((pipe->codec == CAMERA_MJPEG || pipe->codec == CAMERA_H264) &&
           !encoder_run(&pipe->encoder, pipe->buffers[buffer.index], pipe->lengths[buffer.index],
                        capture_us))
         errors++;
@@ -923,7 +1011,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
     uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
     if (++pipe->windows == 2)
       sensor_trim_rate(fd, tenths);
-    if (pipe->codec != CAMERA_RAW) {
+    if (pipe->codec != CAMERA_NONE) {
       uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
       uint32_t encoded = s_window.frames ? s_window.frames : 1;
       ESP_LOGI(TAG,

@@ -476,6 +476,15 @@ menu "AVB Example Configuration"
             bool "MJPEG (hardware JPEG encoder)"
     endchoice
 
+    config EXAMPLE_CAMERA_RAW_VIDEO
+        bool "Offer raw 320x240 video (IEEE 1722 RVF)"
+        depends on EXAMPLE_CAMERA && ESP_AVB_VIDEO && !EXAMPLE_CAMERA_ENCODE_NONE
+        default y
+        help
+            The video output also lists an uncompressed format: 320x240,
+            8-bit 4:2:0, at the frame rate cap. The 1280x960 sensor mode
+            is scaled down by the PPA, about 28 Mbit/s at 30 fps.
+
     config EXAMPLE_CAMERA_MAX_FPS
         int "Camera frame rate cap (fps)"
         depends on EXAMPLE_CAMERA
