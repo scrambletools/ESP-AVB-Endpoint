@@ -141,28 +141,35 @@ typedef struct {
   uint16_t height;
   uint32_t frame_interval_us;
   uint32_t latency_us[2]; /* MJPEG, H.264 */
+  uint16_t sensor_height; /* a crop of the sensor mode this high; 0 for none */
 } camera_mode_t;
+
+static uint16_t sensor_height(const camera_mode_t *mode) {
+  return mode->sensor_height ? mode->sensor_height : mode->height;
+}
 
 static const camera_mode_t s_modes[] = {
 #if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS
-    {800, 640, 26000, {10000, 20000}},
+    {800, 640, 26000, {10000, 20000}, 0},
 #endif
 #if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X800_50FPS
-    {800, 800, 26000, {11000, 22000}},
+    {800, 800, 26000, {11000, 22000}, 0},
 #endif
 #if CONFIG_CAMERA_OV5647_MIPI_RAW10_1280X960_BINNING_45FPS
+    /* 720p (tsLAN Basic Video): the middle 720 lines of the 960p mode. */
+    {1280, 720, 22222, {12000, 28000}, 960},
     /* MJPEG about 13 ms an encode by pixel count: capture + 40 ms.
      * H.264 21 ms an encode, with room to send a ~300 KB spike: capture
      * + 59 ms. */
-    {1280, 960, 22222, {16000, 35000}},
+    {1280, 960, 22222, {16000, 35000}, 0},
 #endif
 #if CONFIG_CAMERA_OV5647_MIPI_RAW10_1920X1080_30FPS
     /* MJPEG 21-23 ms an encode while streaming, 26 ms at most: capture +
      * 60 ms. H.264 35.5 ms an encode (about 27 fps): capture + 75 ms. */
-    {1920, 1080, 33333, {24667, 40000}},
+    {1920, 1080, 33333, {24667, 40000}, 0},
 #endif
 #if CONFIG_CAMERA_OV5647_MIPI_RAW8_800X1280_50FPS
-    {800, 1280, 57800, {15000, 30000}},
+    {800, 1280, 57800, {15000, 30000}, 0},
 #endif
 };
 #define CAMERA_MODE_COUNT (sizeof(s_modes) / sizeof(s_modes[0]))
@@ -719,6 +726,7 @@ typedef struct {
   camera_codec_t codec;
   uint8_t mode;
   uint32_t width, height;
+  uint32_t encode_height, crop_offset, crop_length;
   uint8_t *buffers[CAMERA_BUFFERS];
   uint32_t lengths[CAMERA_BUFFERS];
   bool buffers_requested;
@@ -834,7 +842,7 @@ static void sensor_trim_rate(int fd, uint32_t measured_tenths) {
 static bool sensor_set_mode(int fd, const camera_mode_t *mode) {
   esp_cam_sensor_format_t current = {0};
   if (ioctl(fd, VIDIOC_G_SENSOR_FMT, &current) == 0 && current.width == mode->width &&
-      current.height == mode->height) {
+      current.height == sensor_height(mode)) {
     if (!s_native_vts)
       sensor_note_native(fd, current.fps);
     return true;
@@ -843,7 +851,7 @@ static bool sensor_set_mode(int fd, const camera_mode_t *mode) {
     struct v4l2_sensor_format_enum entry = {.index = i};
     if (ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &entry) != 0)
       break;
-    if (entry.format.width != mode->width || entry.format.height != mode->height)
+    if (entry.format.width != mode->width || entry.format.height != sensor_height(mode))
       continue;
     if (ioctl(fd, VIDIOC_S_SENSOR_FMT, &entry.format) != 0) {
       ESP_LOGE(TAG, "CAMERA,sensor refused mode %s",
@@ -926,6 +934,10 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
   }
   pipe->width = format.fmt.pix.width;
   pipe->height = format.fmt.pix.height;
+  pipe->encode_height = s_modes[pipe->mode].height < pipe->height ? s_modes[pipe->mode].height
+                                                                  : pipe->height;
+  pipe->crop_offset = (pipe->height - pipe->encode_height) / 4 * 2 * pipe->width * 3 / 2;
+  pipe->crop_length = pipe->width * pipe->encode_height * 3 / 2;
   char name[5];
   fourcc(format.fmt.pix.pixelformat, name);
   ESP_LOGI(TAG, "CAMERA,format %" PRIu32 "x%" PRIu32 " %s", pipe->width, pipe->height, name);
@@ -956,7 +968,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
   }
 #if CAMERA_ENCODE
   if ((pipe->codec == CAMERA_MJPEG || pipe->codec == CAMERA_H264) &&
-      !encoder_open(&pipe->encoder, pipe->codec, pipe->width, pipe->height))
+      !encoder_open(&pipe->encoder, pipe->codec, pipe->width, pipe->encode_height))
     goto fail;
 #endif
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -976,7 +988,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
   uint32_t tenths = 10000000 / mode_interval_us(pipe->mode);
   ESP_LOGI(TAG, "CAMERA,streaming %s %" PRIu32 "x%" PRIu32 " at %" PRIu32 ".%" PRIu32
            " fps into %d buffers",
-           codec_name(pipe->codec), pipe->width, pipe->height, tenths / 10, tenths % 10,
+           codec_name(pipe->codec), pipe->width, pipe->encode_height, tenths / 10, tenths % 10,
            CAMERA_BUFFERS);
   return true;
 
@@ -1013,8 +1025,8 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
 #endif
 #if CAMERA_ENCODE
       if ((pipe->codec == CAMERA_MJPEG || pipe->codec == CAMERA_H264) &&
-          !encoder_run(&pipe->encoder, pipe->buffers[buffer.index], pipe->lengths[buffer.index],
-                       capture_us))
+          !encoder_run(&pipe->encoder, pipe->buffers[buffer.index] + pipe->crop_offset,
+                       pipe->crop_length, capture_us))
         errors++;
 #else
       (void)capture_us;
@@ -1037,7 +1049,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
                " fps,level %u,encoded %" PRIu32 ",%" PRIu32 " kbit/s,mean %" PRIu32
                " bytes,peak %" PRIu32 " bytes,key frames %" PRIu32 ",encode mean %" PRId64
                " us max %" PRId64 " us,errors %" PRIu32,
-               codec_name(pipe->codec), pipe->width, pipe->height, captured, tenths / 10,
+               codec_name(pipe->codec), pipe->width, pipe->encode_height, captured, tenths / 10,
                tenths % 10, level, s_window.frames, kbps, (uint32_t)(s_window.bytes / encoded),
                s_window.max_bytes, s_window.key_frames, s_window.encode_us / encoded,
                s_window.max_encode_us, errors);
