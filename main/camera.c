@@ -533,9 +533,38 @@ static void camera_rate_control(int fd, uint32_t length) {
 }
 #endif
 
+#if CAMERA_HAS_H264
+/* Internal RAM kept for the H.264 encoder's line buffers between sessions. */
+static void *s_encoder_reserve;
+
+static size_t encoder_reserve_size(void) {
+  uint32_t widest = 0;
+  for (uint8_t i = 0; i < CAMERA_MODE_COUNT; i++)
+    widest = s_modes[i].width > widest ? s_modes[i].width : widest;
+  uint32_t macroblocks = (widest + 15) / 16;
+  return macroblocks * (3 * 16 * 24 + 128) + 1024;
+}
+
+static void encoder_reserve(bool hold) {
+  if (!hold) {
+    heap_caps_free(s_encoder_reserve);
+    s_encoder_reserve = NULL;
+  } else if (!s_encoder_reserve) {
+    s_encoder_reserve = heap_caps_malloc(encoder_reserve_size(), MALLOC_CAP_INTERNAL);
+    if (!s_encoder_reserve)
+      ESP_LOGW(TAG, "CAMERA,encoder RAM not reserved (%u bytes), largest internal block %u",
+               (unsigned)encoder_reserve_size(),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  }
+}
+#else
+static void encoder_reserve(bool hold) { (void)hold; }
+#endif
+
 static bool encoder_open(camera_encoder_t *encoder, camera_codec_t codec, uint32_t width,
                          uint32_t height) {
   bool h264 = codec == CAMERA_H264;
+  encoder_reserve(false);
   const char *device = h264 ? ESP_VIDEO_H264_DEVICE_NAME : ESP_VIDEO_JPEG_DEVICE_NAME;
   encoder->codec = codec;
   encoder->capture_buffer = NULL;
@@ -586,7 +615,9 @@ static bool encoder_open(camera_encoder_t *encoder, camera_codec_t codec, uint32
   if (!encoder->capture_buffer || ioctl(fd, VIDIOC_QBUF, &buffer) != 0 ||
       ioctl(fd, VIDIOC_STREAMON, &type_cap) != 0 ||
       ioctl(fd, VIDIOC_STREAMON, &type_out) != 0) {
-    ESP_LOGE(TAG, "CAMERA,%s encoder not started", codec_name(codec));
+    ESP_LOGE(TAG, "CAMERA,%s encoder not started, internal RAM %u free, largest block %u",
+             codec_name(codec), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     return false;
   }
   ESP_LOGI(TAG, "CAMERA,%s encoder on, %" PRIu32 "x%" PRIu32 ", output buffer %" PRIu32 " bytes",
@@ -597,8 +628,10 @@ static bool encoder_open(camera_encoder_t *encoder, camera_codec_t codec, uint32
 /* Stops the encoder and frees its buffers, for a pipeline rebuilt in
  * another codec or size. */
 static void encoder_close(camera_encoder_t *encoder) {
-  if (encoder->fd < 0)
+  if (encoder->fd < 0) {
+    encoder_reserve(true);
     return;
+  }
   int fd = encoder->fd;
   int type_out = V4L2_BUF_TYPE_VIDEO_OUTPUT, type_cap = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   ioctl(fd, VIDIOC_STREAMOFF, &type_out);
@@ -614,6 +647,7 @@ static void encoder_close(camera_encoder_t *encoder) {
   close(fd);
   encoder->fd = -1;
   encoder->capture_buffer = NULL;
+  encoder_reserve(true);
 }
 
 /* One raw frame through the encoder; false on a failure. */
@@ -1124,6 +1158,7 @@ static void camera_task(void *arg) {
     ESP_LOGE(TAG, "CAMERA,open %s failed", ESP_VIDEO_MIPI_CSI_DEVICE_NAME);
     vTaskDelete(NULL);
   }
+  encoder_reserve(true);
   struct v4l2_capability capability = {0};
   if (ioctl(fd, VIDIOC_QUERYCAP, &capability) == 0)
     ESP_LOGI(TAG, "CAMERA,device %s, driver %s", (const char *)capability.card,
