@@ -819,7 +819,71 @@ static void sensor_set_max_bands(int fd, uint32_t vts, uint32_t step_reg, uint32
 }
 
 /* Caps the frame rate and fixes the anti-banding to the mains frequency. */
-static void sensor_apply_limits(int fd) {
+
+/* The trimmed frame length and line rate of each sensor mode, kept for its next start. */
+typedef struct {
+  uint16_t width, height;
+  uint32_t vts, lines_per_s;
+} sensor_rate_t;
+static sensor_rate_t s_sensor_rates[CAMERA_MODE_COUNT];
+
+static sensor_rate_t *sensor_rate_slot(const camera_mode_t *mode, bool add) {
+  for (size_t i = 0; i < CAMERA_MODE_COUNT; i++) {
+    sensor_rate_t *rate = &s_sensor_rates[i];
+    if (rate->width == mode->width && rate->height == sensor_height(mode))
+      return rate;
+    if (add && rate->width == 0) {
+      rate->width = mode->width;
+      rate->height = sensor_height(mode);
+      return rate;
+    }
+  }
+  return NULL;
+}
+
+static void sensor_write_rate(int fd, uint32_t vts, uint32_t lines_per_s, uint32_t steps[2]) {
+  uint32_t high = vts >> 8, low = vts & 0xff;
+  sensor_reg(fd, OV5647_VTS_HIGH, &high, true);
+  sensor_reg(fd, OV5647_VTS_LOW, &low, true);
+  const uint32_t regs[2] = {OV5647_BAND_STEP60_HIGH, OV5647_BAND_STEP50_HIGH};
+  steps[0] = lines_per_s / 120;
+  steps[1] = lines_per_s / 100;
+  for (int i = 0; i < 2; i++) {
+    high = steps[i] >> 8;
+    low = steps[i] & 0xff;
+    sensor_reg(fd, regs[i], &high, true);
+    sensor_reg(fd, regs[i] + 1, &low, true);
+  }
+  sensor_set_max_bands(fd, vts, OV5647_BAND_STEP60_HIGH, OV5647_MAX_BANDS60);
+  sensor_set_max_bands(fd, vts, OV5647_BAND_STEP50_HIGH, OV5647_MAX_BANDS50);
+}
+
+/* Trims the frame length and band steps to the measured frame rate. */
+static void sensor_trim_rate(int fd, const camera_mode_t *mode, uint32_t measured_mfps) {
+  uint32_t vts;
+  uint32_t cap_mfps = CONFIG_EXAMPLE_CAMERA_MAX_FPS * 1000;
+  uint32_t expected_mfps = s_native_fps < CONFIG_EXAMPLE_CAMERA_MAX_FPS ? s_native_fps * 1000 : cap_mfps;
+  if (!expected_mfps || (uint64_t)measured_mfps * 100 < (uint64_t)expected_mfps * 97 ||
+      !sensor_reg16(fd, OV5647_VTS_HIGH, &vts) || !vts)
+    return;
+  uint32_t lines_per_s = (uint32_t)((uint64_t)measured_mfps * vts / 1000);
+  uint32_t new_vts = vts;
+  if (measured_mfps > cap_mfps)
+    new_vts = (uint32_t)(((uint64_t)measured_mfps * vts + cap_mfps - 1) / cap_mfps);
+  uint32_t steps[2];
+  sensor_write_rate(fd, new_vts, lines_per_s, steps);
+  sensor_rate_t *rate = sensor_rate_slot(mode, true);
+  if (rate) {
+    rate->vts = new_vts;
+    rate->lines_per_s = lines_per_s;
+  }
+  ESP_LOGI(TAG,
+           "CAMERA,measured %" PRIu32 ".%03" PRIu32 " fps: VTS %" PRIu32 " to %" PRIu32
+           ", band steps %" PRIu32 "/%" PRIu32 " lines",
+           measured_mfps / 1000, measured_mfps % 1000, vts, new_vts, steps[0], steps[1]);
+}
+
+static void sensor_apply_limits(int fd, const camera_mode_t *mode) {
   uint32_t vts = s_native_vts;
   if (s_native_fps > CONFIG_EXAMPLE_CAMERA_MAX_FPS && s_native_vts) {
     vts = s_native_vts * s_native_fps / CONFIG_EXAMPLE_CAMERA_MAX_FPS;
@@ -845,37 +909,12 @@ static void sensor_apply_limits(int fd) {
   }
   ESP_LOGI(TAG, "CAMERA,sensor %u fps (VTS %" PRIu32 " to %" PRIu32 "), anti-banding %d Hz",
            s_native_fps, s_native_vts, vts, CAMERA_MAINS_HZ);
-}
-
-/* Trims the frame length and band steps to the measured frame rate. */
-static void sensor_trim_rate(int fd, uint32_t measured_mfps) {
-  uint32_t vts;
-  uint32_t cap_mfps = CONFIG_EXAMPLE_CAMERA_MAX_FPS * 1000;
-  uint32_t expected_mfps = s_native_fps < CONFIG_EXAMPLE_CAMERA_MAX_FPS ? s_native_fps * 1000 : cap_mfps;
-  if (!expected_mfps || (uint64_t)measured_mfps * 100 < (uint64_t)expected_mfps * 97 ||
-      !sensor_reg16(fd, OV5647_VTS_HIGH, &vts) || !vts)
-    return;
-  uint64_t lines_per_s = (uint64_t)measured_mfps * vts / 1000;
-  uint32_t new_vts = vts;
-  if (measured_mfps > cap_mfps) {
-    new_vts = (uint32_t)(((uint64_t)measured_mfps * vts + cap_mfps - 1) / cap_mfps);
-    uint32_t high = new_vts >> 8, low = new_vts & 0xff;
-    sensor_reg(fd, OV5647_VTS_HIGH, &high, true);
-    sensor_reg(fd, OV5647_VTS_LOW, &low, true);
+  const sensor_rate_t *rate = sensor_rate_slot(mode, false);
+  if (rate && rate->vts) {
+    uint32_t steps[2];
+    sensor_write_rate(fd, rate->vts, rate->lines_per_s, steps);
+    ESP_LOGI(TAG, "CAMERA,trimmed VTS %" PRIu32 " kept", rate->vts);
   }
-  uint32_t steps[2][2] = {{OV5647_BAND_STEP60_HIGH, (uint32_t)(lines_per_s / 120)},
-                          {OV5647_BAND_STEP50_HIGH, (uint32_t)(lines_per_s / 100)}};
-  for (int i = 0; i < 2; i++) {
-    uint32_t high = steps[i][1] >> 8, low = steps[i][1] & 0xff;
-    sensor_reg(fd, steps[i][0], &high, true);
-    sensor_reg(fd, steps[i][0] + 1, &low, true);
-  }
-  sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP60_HIGH, OV5647_MAX_BANDS60);
-  sensor_set_max_bands(fd, new_vts, OV5647_BAND_STEP50_HIGH, OV5647_MAX_BANDS50);
-  ESP_LOGI(TAG,
-           "CAMERA,measured %" PRIu32 ".%03" PRIu32 " fps: VTS %" PRIu32 " to %" PRIu32
-           ", band steps %" PRIu32 "/%" PRIu32 " lines",
-           measured_mfps / 1000, measured_mfps % 1000, vts, new_vts, steps[0][1], steps[1][1]);
 }
 
 /* Puts the sensor in a mode by its size, unless it is in it already. The
@@ -957,7 +996,7 @@ static bool pipeline_open(int fd, uint32_t want, camera_pipeline_t *pipe) {
 #endif
   if (pipe->mode >= CAMERA_MODE_COUNT || !sensor_set_mode(fd, &s_modes[pipe->mode]))
     return false;
-  sensor_apply_limits(fd);
+  sensor_apply_limits(fd, &s_modes[pipe->mode]);
 
   struct v4l2_format format = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
   if (ioctl(fd, VIDIOC_G_FMT, &format) != 0) {
@@ -1101,7 +1140,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       continue;
     uint32_t tenths = (uint32_t)(window_captured * 10000000LL / span);
     if (++pipe->windows == 2)
-      sensor_trim_rate(fd, (uint32_t)(1000000000LL / interval_us));
+      sensor_trim_rate(fd, &s_modes[pipe->mode], (uint32_t)(1000000000LL / interval_us));
     if (pipe->codec != CAMERA_NONE) {
       uint32_t kbps = (uint32_t)(s_window.bytes * 8000 / span);
       uint32_t encoded = s_window.frames ? s_window.frames : 1;
