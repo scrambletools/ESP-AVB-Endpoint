@@ -7,6 +7,16 @@ menu "AVB Example Configuration"
             Set the name of the AVB entity. This name will be used 
             to identify this device in the AVB network.
 
+    config EXAMPLE_AVB_TALKER_PATH_LATENCY_US
+        int "Audio talker path latency (us)"
+        range 0 100000
+        default 0
+        help
+            Time from the capture of a microphone sample to the transfer of
+            its AVTPDU to the MAC, as measured on this board. The talker
+            states it in each output AUDIO_CLUSTER's path_latency. 0 leaves
+            esp_avb's estimate from its capture buffering.
+
     config EXAMPLE_AVB_MODEL_ID
         hex "Model ID"
         default 0x8C1F6436C0320001 if ESP_AVB_ROLE_ENDPOINT_WIRELESS

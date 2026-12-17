@@ -181,6 +181,7 @@ static void start_ethernet_endpoint(void) {
   avb_config_s avb_config = AVB_DEFAULT_CONFIG();
   avb_config.entity_name = CONFIG_EXAMPLE_AVB_ENTITY_NAME;
   avb_config.model_id = CONFIG_EXAMPLE_AVB_MODEL_ID;
+  avb_config.talker_path_latency_ns = CONFIG_EXAMPLE_AVB_TALKER_PATH_LATENCY_US * 1000u;
   avb_config.talker = CONFIG_EXAMPLE_AVB_TALKER;
   avb_config.listener = CONFIG_EXAMPLE_AVB_LISTENER;
   avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;
@@ -475,6 +476,7 @@ static void start_wifi_endpoint(void) {
   avb_config_s avb_config = AVB_DEFAULT_CONFIG();
   avb_config.entity_name = CONFIG_EXAMPLE_AVB_ENTITY_NAME;
   avb_config.model_id = CONFIG_EXAMPLE_AVB_MODEL_ID;
+  avb_config.talker_path_latency_ns = CONFIG_EXAMPLE_AVB_TALKER_PATH_LATENCY_US * 1000u;
   avb_config.talker = CONFIG_EXAMPLE_AVB_TALKER;
   avb_config.listener = CONFIG_EXAMPLE_AVB_LISTENER;
   avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;

@@ -53,7 +53,11 @@
 #define CAMERA_RAW_SCALE 4
 #define CAMERA_RAW_LATENCY_US 30000
 #define CAMERA_RATE_SLACK_US 500
+#define CAMERA_EXPOSURE_EVERY 8
 
+#define OV5647_EXPOSURE_TOP 0x3500
+#define OV5647_EXPOSURE_HIGH 0x3501
+#define OV5647_EXPOSURE_LOW 0x3502
 #define OV5647_VTS_HIGH 0x380e
 #define OV5647_VTS_LOW 0x380f
 #define OV5647_BAND_STEP50_HIGH 0x3a08
@@ -299,8 +303,10 @@ esp_err_t camera_video_register(void) {
         .width = s_modes[i].width,
         .height = s_modes[i].height,
         .frame_interval_us = mode_interval_us(i),
-        .latency_us = {s_modes[i].latency_us[0], s_modes[i].latency_us[1],
-                       CAMERA_RAW_LATENCY_US},
+        /* Capture is at mid-exposure, up to a frame before the dequeue. */
+        .latency_us = {s_modes[i].latency_us[0] + mode_interval_us(i),
+                       s_modes[i].latency_us[1] + mode_interval_us(i),
+                       CAMERA_RAW_LATENCY_US + mode_interval_us(i)},
     };
   }
   uint8_t start = camera_start_mode();
@@ -803,6 +809,19 @@ static bool sensor_reg16(int fd, uint32_t high_reg, uint32_t *value) {
   return true;
 }
 
+/* Time from the middle row's mid-exposure to the frame's dequeue. */
+static int64_t exposure_offset_us(int fd, const camera_mode_t *mode, int64_t interval_us) {
+  uint32_t vts, top, high, low;
+  if (!sensor_reg16(fd, OV5647_VTS_HIGH, &vts) || !vts ||
+      !sensor_reg(fd, OV5647_EXPOSURE_TOP, &top, false) ||
+      !sensor_reg(fd, OV5647_EXPOSURE_HIGH, &high, false) ||
+      !sensor_reg(fd, OV5647_EXPOSURE_LOW, &low, false))
+    return -1;
+  uint32_t exposure_lines = (((top & 0x0f) << 16) | (high << 8) | low) >> 4;
+  uint32_t lines = sensor_height(mode) / 2 + exposure_lines / 2;
+  return interval_us * lines / vts;
+}
+
 /* The current mode's own frame length and rate, before the cap. */
 static uint32_t s_native_vts;
 static uint8_t s_native_fps;
@@ -1106,7 +1125,7 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
   int64_t estimate_us = 0, interval_us = mode_interval_us(pipe->mode);
   /* Frames over the rate cap are skipped until the sensor is trimmed. */
   const int64_t cap_us = 1000000 / CONFIG_EXAMPLE_CAMERA_MAX_FPS;
-  int64_t last_capture_us = 0, credit_us = 0;
+  int64_t last_capture_us = 0, credit_us = 0, offset_us = 0;
   while (atomic_load(&s_want) == want) {
     struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
                                  .memory = V4L2_MEMORY_MMAP};
@@ -1115,17 +1134,23 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
-    int64_t capture_us = capture_time(esp_timer_get_time(), &estimate_us, &interval_us);
+    int64_t dequeued_us = capture_time(esp_timer_get_time(), &estimate_us, &interval_us);
+    if (captured % CAMERA_EXPOSURE_EVERY == 0) {
+      int64_t offset = exposure_offset_us(fd, &s_modes[pipe->mode], interval_us);
+      if (offset >= 0 && offset <= interval_us)
+        offset_us = offset;
+    }
+    int64_t capture_us = dequeued_us - offset_us;
     bool keep = true;
     if (last_capture_us) {
-      credit_us += capture_us - last_capture_us;
+      credit_us += dequeued_us - last_capture_us;
       if (credit_us > 2 * cap_us)
         credit_us = 2 * cap_us;
       keep = credit_us >= cap_us - CAMERA_RATE_SLACK_US;
       if (keep)
         credit_us -= cap_us;
     }
-    last_capture_us = capture_us;
+    last_capture_us = dequeued_us;
     if ((buffer.flags & V4L2_BUF_FLAG_DONE) && buffer.index < CAMERA_BUFFERS) {
       captured++;
       window_captured++;
