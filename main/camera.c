@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "driver/i2c_master.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -1259,7 +1260,7 @@ static void camera_task(void *arg) {
 }
 
 esp_err_t camera_start(void) {
-  static const esp_video_init_csi_config_t csi = {
+  static esp_video_init_csi_config_t csi = {
       .sccb_config =
           {
               .init_sccb = true,
@@ -1288,7 +1289,19 @@ esp_err_t camera_start(void) {
 #if !CAMERA_VIDEO_STREAM
   atomic_store(&s_want, camera_want(CAMERA_START_CODEC, camera_start_mode()));
 #endif
+  /* The codec may share the SCCB pins: use its bus where it made one. */
+  i2c_master_bus_handle_t shared;
+  if (i2c_master_get_bus_handle(CONFIG_EXAMPLE_CAMERA_SCCB_PORT, &shared) == ESP_OK) {
+    csi.sccb_config.init_sccb = false;
+    csi.sccb_config.i2c_handle = shared;
+  }
   esp_err_t err = esp_video_init(&config);
+  if (err != ESP_OK && csi.sccb_config.init_sccb &&
+      i2c_master_get_bus_handle(CONFIG_EXAMPLE_CAMERA_SCCB_PORT, &shared) == ESP_OK) {
+    csi.sccb_config.init_sccb = false;
+    csi.sccb_config.i2c_handle = shared;
+    err = esp_video_init(&config);
+  }
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "CAMERA,esp_video_init failed (SCCB port %d, SCL %d, SDA %d): %s",
              CONFIG_EXAMPLE_CAMERA_SCCB_PORT, CONFIG_EXAMPLE_CAMERA_SCCB_SCL,
