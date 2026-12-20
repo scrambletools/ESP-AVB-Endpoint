@@ -1291,6 +1291,14 @@ esp_err_t camera_start(void) {
 #endif
   /* The codec may share the SCCB pins: use its bus where it made one. */
   i2c_master_bus_handle_t shared;
+#if !CONFIG_EXAMPLE_AVB_CODEC_DISABLED && !CONFIG_EXAMPLE_AVB_CODEC_NONE
+  /* Let the codec make the bus and finish its setup before the sensor's. */
+  for (int waited_ms = 0; waited_ms < 10000 &&
+                          i2c_master_get_bus_handle(CONFIG_EXAMPLE_CAMERA_SCCB_PORT, &shared) != ESP_OK;
+       waited_ms += 100)
+    vTaskDelay(pdMS_TO_TICKS(100));
+  vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
   if (i2c_master_get_bus_handle(CONFIG_EXAMPLE_CAMERA_SCCB_PORT, &shared) == ESP_OK) {
     csi.sccb_config.init_sccb = false;
     csi.sccb_config.i2c_handle = shared;
