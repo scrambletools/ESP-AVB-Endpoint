@@ -183,11 +183,16 @@ static void start_ethernet_endpoint(void) {
   avb_config.model_id = CONFIG_EXAMPLE_AVB_MODEL_ID;
   avb_config.talker_path_latency_ns = CONFIG_EXAMPLE_AVB_TALKER_PATH_LATENCY_US * 1000u;
   avb_config.talker = CONFIG_EXAMPLE_AVB_TALKER;
-  avb_config.listener = CONFIG_EXAMPLE_AVB_LISTENER;
-  avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;
-  avb_config.default_mic_gain_tenth_db = CONFIG_EXAMPLE_AVB_MIC_GAIN_TENTH_DB;
+#if CONFIG_EXAMPLE_AVB_LISTENER
+  avb_config.listener = true;
   avb_config.default_speaker_vol_tenth_db =
       CONFIG_EXAMPLE_AVB_SPEAKER_VOL_TENTH_DB;
+#else
+  avb_config.listener = false;
+  avb_config.default_speaker_vol_tenth_db = -955;
+#endif
+  avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;
+  avb_config.default_mic_gain_tenth_db = CONFIG_EXAMPLE_AVB_MIC_GAIN_TENTH_DB;
   avb_config.atdecc_control = CONFIG_EXAMPLE_AVB_REMOTE_CONTROL;
   avb_config.eth_handle = s_eth_handle;
   avb_config.eth_interface = "ETH_0";
@@ -478,11 +483,16 @@ static void start_wifi_endpoint(void) {
   avb_config.model_id = CONFIG_EXAMPLE_AVB_MODEL_ID;
   avb_config.talker_path_latency_ns = CONFIG_EXAMPLE_AVB_TALKER_PATH_LATENCY_US * 1000u;
   avb_config.talker = CONFIG_EXAMPLE_AVB_TALKER;
-  avb_config.listener = CONFIG_EXAMPLE_AVB_LISTENER;
-  avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;
-  avb_config.default_mic_gain_tenth_db = CONFIG_EXAMPLE_AVB_MIC_GAIN_TENTH_DB;
+#if CONFIG_EXAMPLE_AVB_LISTENER
+  avb_config.listener = true;
   avb_config.default_speaker_vol_tenth_db =
       CONFIG_EXAMPLE_AVB_SPEAKER_VOL_TENTH_DB;
+#else
+  avb_config.listener = false;
+  avb_config.default_speaker_vol_tenth_db = -955;
+#endif
+  avb_config.default_sample_rate = CONFIG_EXAMPLE_AVB_SAMPLE_RATE;
+  avb_config.default_mic_gain_tenth_db = CONFIG_EXAMPLE_AVB_MIC_GAIN_TENTH_DB;
   avb_config.atdecc_control = CONFIG_EXAMPLE_AVB_REMOTE_CONTROL;
   avb_config.eth_handle = NULL;
   avb_config.eth_interface = "WIFI_STA_DEF";
