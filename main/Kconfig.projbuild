@@ -540,12 +540,14 @@ menu "AVB Example Configuration"
         int "H.264 minimum QP"
         depends on EXAMPLE_CAMERA && !EXAMPLE_CAMERA_ENCODE_NONE
         range 0 51
-        default 20
+        default 26
         help
             With esp_video's default QP range (25 to 26) the quantizer is
             pinned and the bitrate is whatever the picture needs (about
             120 Mbit/s at 1080p); a wide range lets rate control meet
-            EXAMPLE_CAMERA_H264_BITRATE.
+            EXAMPLE_CAMERA_H264_BITRATE. Below 26 a detailed 720p IDR
+            can outgrow what a Class B 1500 x 1 reservation carries in
+            one frame period.
 
     config EXAMPLE_CAMERA_H264_MAX_QP
         int "H.264 maximum QP"

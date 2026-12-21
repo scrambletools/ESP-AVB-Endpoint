@@ -491,11 +491,27 @@ typedef struct {
 
 static camera_rate_t s_rate;
 
+typedef struct {
+  uint32_t bitrate;
+  uint32_t ceiling;
+  int64_t ceiling_at_us;
+  uint32_t calm_idrs;
+  bool set_failed;
+  /* Per report window. */
+  uint32_t lowest_bitrate, steps_down, steps_up, peak_percent;
+} camera_h264_rate_t;
+
+static camera_h264_rate_t s_h264_rate;
+
 /* Each MJPEG pipeline starts from the configured quality. */
 static void camera_rate_reset(void) {
   memset(&s_rate, 0, sizeof(s_rate));
   s_rate.quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY;
   s_rate.lowest_quality = CONFIG_EXAMPLE_CAMERA_MJPEG_QUALITY;
+  memset(&s_h264_rate, 0, sizeof(s_h264_rate));
+  s_h264_rate.bitrate = CONFIG_EXAMPLE_CAMERA_H264_BITRATE;
+  s_h264_rate.ceiling = CONFIG_EXAMPLE_CAMERA_H264_BITRATE;
+  s_h264_rate.lowest_bitrate = CONFIG_EXAMPLE_CAMERA_H264_BITRATE;
 }
 
 static void camera_rate_control(int fd, uint32_t length) {
@@ -538,6 +554,64 @@ static void camera_rate_control(int fd, uint32_t length) {
   s_rate.quality = quality;
   if (quality < s_rate.lowest_quality)
     s_rate.lowest_quality = quality;
+}
+
+/* H.264 keeps the same budget by its bitrate, the one setting the encoder takes while it runs. */
+#define CAMERA_H264_HIGH_PERCENT 85
+#define CAMERA_H264_LOW_PERCENT 60
+#define CAMERA_H264_RAISE_IDRS 5
+#define CAMERA_H264_MIN_BITRATE 2000000
+#define CAMERA_H264_CEILING_HOLD_US 60000000
+
+static void camera_h264_rate_control(int fd, uint32_t length, bool key) {
+  size_t budget = esp_avb_video_frame_budget();
+  if (budget == 0)
+    return;
+  uint32_t percent = (uint32_t)((uint64_t)length * 100 / budget);
+  if (percent > s_h264_rate.peak_percent)
+    s_h264_rate.peak_percent = percent;
+  uint32_t bitrate = s_h264_rate.bitrate;
+  int64_t now_us = esp_timer_get_time();
+  if (percent >= CAMERA_H264_HIGH_PERCENT) {
+    /* Climb back no closer than a tenth under what overshot. */
+    s_h264_rate.ceiling = bitrate - bitrate / 10;
+    s_h264_rate.ceiling_at_us = now_us;
+    bitrate = percent >= 100 ? bitrate / 2 : bitrate - bitrate / 4;
+    s_h264_rate.calm_idrs = 0;
+  } else if (key && percent < CAMERA_H264_LOW_PERCENT) {
+    if (++s_h264_rate.calm_idrs >= CAMERA_H264_RAISE_IDRS) {
+      s_h264_rate.calm_idrs = 0;
+      bitrate += bitrate / 16;
+    }
+  } else if (key) {
+    s_h264_rate.calm_idrs = 0;
+  }
+  if (s_h264_rate.ceiling < CONFIG_EXAMPLE_CAMERA_H264_BITRATE &&
+      now_us - s_h264_rate.ceiling_at_us > CAMERA_H264_CEILING_HOLD_US) {
+    s_h264_rate.ceiling += s_h264_rate.ceiling / 10;
+    s_h264_rate.ceiling_at_us = now_us;
+  }
+  if (bitrate > s_h264_rate.ceiling)
+    bitrate = s_h264_rate.ceiling;
+  if (bitrate > CONFIG_EXAMPLE_CAMERA_H264_BITRATE)
+    bitrate = CONFIG_EXAMPLE_CAMERA_H264_BITRATE;
+  if (bitrate < CAMERA_H264_MIN_BITRATE)
+    bitrate = CAMERA_H264_MIN_BITRATE;
+  if (bitrate == s_h264_rate.bitrate)
+    return;
+  if (!encoder_set(fd, V4L2_CID_MPEG_VIDEO_BITRATE, (int32_t)bitrate)) {
+    if (!s_h264_rate.set_failed)
+      ESP_LOGW(TAG, "CAMERA,H.264 bitrate %" PRIu32 " not set", bitrate);
+    s_h264_rate.set_failed = true;
+    return;
+  }
+  if (bitrate < s_h264_rate.bitrate)
+    s_h264_rate.steps_down++;
+  else
+    s_h264_rate.steps_up++;
+  s_h264_rate.bitrate = bitrate;
+  if (bitrate < s_h264_rate.lowest_bitrate)
+    s_h264_rate.lowest_bitrate = bitrate;
 }
 #endif
 
@@ -697,7 +771,9 @@ static bool encoder_run(camera_encoder_t *encoder, uint8_t *frame, uint32_t leng
       s_forcing_idr = false;
       s_video_window.forced_idrs++;
     }
-    if (!h264)
+    if (h264)
+      camera_h264_rate_control(fd, out.bytesused, key);
+    else
       camera_rate_control(fd, out.bytesused);
 #else
     (void)key;
@@ -1212,9 +1288,19 @@ static void pipeline_run(int fd, camera_pipeline_t *pipe, uint32_t want) {
       } else {
         ESP_LOGI(TAG,
                  "CAMERA,video,queued %" PRIu32 ",not streaming %" PRIu32 ",dropped %" PRIu32
-                 ",forced IDRs %" PRIu32,
+                 ",forced IDRs %" PRIu32 ",bitrate %" PRIu32 " kbit/s (ceiling %" PRIu32
+                 ", lowest %" PRIu32 ", down %" PRIu32 ", up %" PRIu32 "),peak %" PRIu32
+                 "%% of budget %u bytes",
                  s_video_window.queued, s_video_window.not_streaming, s_video_window.dropped,
-                 s_video_window.forced_idrs);
+                 s_video_window.forced_idrs, s_h264_rate.bitrate / 1000,
+                 s_h264_rate.ceiling / 1000, s_h264_rate.lowest_bitrate / 1000,
+                 s_h264_rate.steps_down,
+                 s_h264_rate.steps_up, s_h264_rate.peak_percent,
+                 (unsigned)esp_avb_video_frame_budget());
+        s_h264_rate.lowest_bitrate = s_h264_rate.bitrate;
+        s_h264_rate.steps_down = 0;
+        s_h264_rate.steps_up = 0;
+        s_h264_rate.peak_percent = 0;
       }
       memset(&s_video_window, 0, sizeof(s_video_window));
 #endif
