@@ -123,7 +123,7 @@ controller, and the Apple ATDECC controller (built into MacOS).
   Ethernet if it doesn't come up. Its firmware is a second firmware
   image for ATDECC controllers ("Coprocessor firmware", through
   esp_hosted_avb), and the entity model's variant octet gains 10
-  (model 8C1F6436C0301001 with the ES8389 hat, ...1101 with the ES8311). Failover
+  (model 8C1F6436C0301002 with the ES8389 hat, ...1102 with the ES8311). Failover
   from wired to wireless over the coprocessor is being built: wired
   preferred whenever it is connected, and a stream that moves to Wi-Fi
   reconnects as Class B only where its talker offers Class B, otherwise

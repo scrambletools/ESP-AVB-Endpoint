@@ -19,22 +19,30 @@ menu "AVB Example Configuration"
 
     config EXAMPLE_AVB_MODEL_ID
         hex "Model ID"
-        default 0x8C1F6436C0320001 if ESP_AVB_ROLE_ENDPOINT_WIRELESS
-        default 0x8C1F6436C0300201 if EXAMPLE_CAMERA && ESP_AVB_VIDEO && !EXAMPLE_CAMERA_ENCODE_NONE
-        default 0x8C1F6436C0301001 if EXAMPLE_AVB_CODEC_ES8389_HAT && EXAMPLE_WIFI_COPROCESSOR
-        default 0x8C1F6436C0300001 if EXAMPLE_AVB_CODEC_ES8389_HAT
-        default 0x8C1F6436C0301101 if EXAMPLE_WIFI_COPROCESSOR
-        default 0x8C1F6436C0300101
+        default 0x8C1F6436C0360101 if IDF_TARGET_ESP32S3 && EXAMPLE_AVB_CODEC_NONE
+        default 0x8C1F6436C0360001 if IDF_TARGET_ESP32S3
+        default 0x8C1F6436C0380101 if IDF_TARGET_ESP32C5 && EXAMPLE_AVB_CODEC_NONE
+        default 0x8C1F6436C0380001 if IDF_TARGET_ESP32C5
+        default 0x8C1F6436C0320101 if ESP_AVB_ROLE_ENDPOINT_WIRELESS && EXAMPLE_AVB_CODEC_NONE
+        default 0x8C1F6436C0320002 if ESP_AVB_ROLE_ENDPOINT_WIRELESS
+        default 0x8C1F6436C0300202 if EXAMPLE_CAMERA && ESP_AVB_VIDEO && !EXAMPLE_CAMERA_ENCODE_NONE
+        default 0x8C1F6436C0301002 if EXAMPLE_AVB_CODEC_ES8389_HAT && EXAMPLE_WIFI_COPROCESSOR
+        default 0x8C1F6436C0300004 if EXAMPLE_AVB_CODEC_ES8389_HAT && ESP_AVB_PLAYOUT_DELAY_CONTROL
+        default 0x8C1F6436C0300003 if EXAMPLE_AVB_CODEC_ES8389_HAT
+        default 0x8C1F6436C0301102 if EXAMPLE_WIFI_COPROCESSOR
+        default 0x8C1F6436C0300102
         help
             The IEEE 1722.1 entity model ID, one per AEM layout, from the
-            Scramble Tools MA-S as scrambletools/registry assigns them:
-            8C:1F:64:36:C0:30 is the wired ESP32-P4 endpoint and
-            8C:1F:64:36:C0:32 the wireless ESP32-C6 one. The next octet
+            Scramble Tools MA-S as scrambletools/registry assigns them.
+            8C:1F:64:36:C0:30 is the wired ESP32-P4 endpoint. The Wi-Fi
+            stations are 8C:1F:64:36:C0:32 for the ESP32-C6, :36 for the
+            ESP32-S3 and :38 for the ESP32-C5. On the P4 the next octet
             is the board variant (00 the ES8389 hat, 01 the onboard
             ES8311, 02 a camera with its video output and Video size
             control, plus 10 with a Wi-Fi coprocessor, which adds a memory
-            object) and the last the AEM's revision. A build that changes
-            its AEM takes a new revision, registered first.
+            object). On a station it is the codec (00 the onboard ES8311,
+            01 none). The last octet is the AEM's revision. A build that
+            changes its AEM takes a new revision, registered first.
 
     config EXAMPLE_WIFI_COPROCESSOR
         bool "Board has an ESP-Hosted Wi-Fi coprocessor" if IDF_TARGET_ESP32P4
